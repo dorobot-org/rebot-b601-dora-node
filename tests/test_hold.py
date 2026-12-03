@@ -48,3 +48,28 @@ def test_min_lift_met_enables():
     arm = ArmController(bus, HW, *LIM)
     report = run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None, min_lift=0.3)
     assert report["estop"] is True and bus.enable_calls == 1
+
+
+def test_waits_for_a_steady_lift_before_enabling():
+    bus = FakeBus(HW, start_joints=[0.0, -0.02, 0.0, 0.0, 0.0, 0.0])
+    arm = ArmController(bus, HW, *LIM)
+    calls = []
+
+    def sleep(s):  # the person lifts the arm on the 5th read and then holds it still
+        calls.append(s)
+        if len(calls) == 5:
+            bus.move_by_hand("joint2", 0.5)
+            bus.move_by_hand("joint3", 0.8)
+        assert bus.enable_calls == 0 or len(calls) > 5 + 10  # never enabled before 2 s (10 reads) steady
+
+    report = run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=sleep, min_lift=0.3, wait_lift=30.0)
+    assert bus.enable_calls == 1
+    assert report["start"][1] == pytest.approx(0.5)
+
+
+def test_wait_lift_times_out_without_enabling():
+    bus = FakeBus(HW, start_joints=[0.0, -0.02, 0.0, 0.0, 0.0, 0.0])
+    arm = ArmController(bus, HW, *LIM)
+    with pytest.raises(RuntimeError, match="not lifted"):
+        run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None, min_lift=0.3, wait_lift=2.0)
+    assert bus.enable_calls == 0

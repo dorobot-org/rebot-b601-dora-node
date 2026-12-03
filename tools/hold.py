@@ -18,15 +18,43 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 
 
-def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None):
+READ_PERIOD = 0.2  # s between reads while waiting for the lift
+STEADY_S = 2.0  # the lifted arm must hold still (every joint within STEADY_TOL) this long before enabling
+STEADY_TOL = 0.02
+
+
+def _wait_for_lift(arm, min_lift, wait_s, out, sleep):
+    """Read (motors off) until joint2 >= min_lift and the arm is steady for STEADY_S; at most wait_s."""
+    needed = int(round(STEADY_S / READ_PERIOD)) + 1  # reads spanning STEADY_S
+    steady, ref = 0, None
+    for i in range(int(wait_s / READ_PERIOD)):
+        sleep(READ_PERIOD)
+        arm.tick()  # motors off: reads only
+        if arm.q[1] < min_lift:
+            steady, ref = 0, None
+        elif ref is None or np.max(np.abs(arm.q - ref)) > STEADY_TOL:
+            steady, ref = 1, arm.q.copy()
+        else:
+            steady += 1
+        if i % 5 == 0:
+            out(f"waiting for the lift: joint2 {arm.q[1]:+.3f} (need {min_lift}), steady {steady}/{needed}")
+        if steady >= needed:
+            return
+    raise RuntimeError(f"arm not lifted and steady within {wait_s} s (joint2 {arm.q[1]:.3f}). Motors not enabled.")
+
+
+def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_lift=None):
     """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, estop}.
 
     min_lift: refuse to enable unless joint2 (shoulder) reads at least this (rad): for the lifted-pose test.
+    wait_lift: with min_lift, wait up to this many seconds (motors off) for the arm to be lifted and steady.
     """
     dt = 1.0 / arm.hw.control_hz
     try:
         arm.start(enable=False)
         out(f"read (motors off): {np.round(arm.q, 4).tolist()}")
+        if min_lift is not None and wait_lift:
+            _wait_for_lift(arm, min_lift, wait_lift, out, sleep)
         if min_lift is not None and arm.q[1] < min_lift:
             raise RuntimeError(f"joint2 reads {arm.q[1]:.3f} rad, below --min-lift {min_lift}: "
                                "lift the arm first. Motors not enabled.")
@@ -65,9 +93,13 @@ def main(argv=None):
     p.add_argument("--damp", type=float, default=2.0, help="seconds")
     p.add_argument("--min-lift", type=float, default=None,
                    help="refuse to enable unless joint2 reads at least this (rad)")
+    p.add_argument("--wait-lift", type=float, default=None,
+                   help="with --min-lift: wait up to this many seconds (motors off) for a steady lift")
+    p.add_argument("--delay", type=float, default=0.0, help="seconds to wait before anything else")
     a = p.parse_args(argv)
+    time.sleep(a.delay)
     arm, _ = build_controller({"B601_BUS": "motorbridge"})
-    run(arm, a.hold, a.damp, min_lift=a.min_lift)
+    run(arm, a.hold, a.damp, min_lift=a.min_lift, wait_lift=a.wait_lift)
 
 
 if __name__ == "__main__":
