@@ -3,7 +3,7 @@
 
 Usage: python tools/build_sim.py <reBotArm_control_py>/urdf/00-arm-rs_asm-v3/urdf/00-arm-rs_asm-v3.urdf
 
-The model has the six arm joints first (qpos[0:6], one position actuator each, so the arm description's
+The model has no self-collision (the arm collides with the floor only), the six arm joints first (qpos[0:6], one position actuator each, so the arm description's
 defaults hold: no simulation layout fields), the two gripper fingers after them without actuators, a floor,
 and a keyframe at the description's home pose. The meshes stay in the vendor checkout.
 """
@@ -34,18 +34,23 @@ def compile_urdf(urdf: Path) -> "mujoco.MjModel":
 
 def build(urdf: Path) -> str:
     spec = _spec(urdf)
+    # No self-collision: the convex hulls of neighbouring link meshes overlap (base_link and link1 by 1 cm
+    # at home, and base_link is welded to the world, so MuJoCo's parent-child filter does not apply). Arm
+    # geoms (contype 1, conaffinity 2) collide only with the floor (contype 2, conaffinity 1).
+    for geom in spec.geoms:
+        geom.contype, geom.conaffinity = 1, 2
     spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[1, 1, 0.1], pos=[0, 0, 0],
-                            rgba=[0.8, 0.8, 0.8, 1])
+                            rgba=[0.8, 0.8, 0.8, 1], contype=2, conaffinity=1)
     spec.worldbody.add_light(pos=[0, 0, 2], dir=[0, 0, -1])
     for name, kp in zip(ARM_JOINTS, KP):
         j = spec.joint(name)
-        j.damping = 2.0
+        j.damping = [2.0, 0.0, 0.0]  # MuJoCo 4: polynomial coefficients; dora-mujoco overrides it anyway
         act = spec.add_actuator(name=f"act_{name}", target=name, trntype=mujoco.mjtTrn.mjTRN_JOINT)
         act.set_to_position(kp=kp)
         act.ctrlrange = j.range
         act.ctrllimited = mujoco.mjtLimited.mjLIMITED_TRUE
     model = spec.compile()
-    key = spec.add_key(name="home", qpos=[0.0] * model.nq, ctrl=[0.0] * model.nu)
+    spec.add_key(name="home", qpos=[0.0] * model.nq, ctrl=[0.0] * model.nu)
     spec.compile()
     return spec.to_xml()
 

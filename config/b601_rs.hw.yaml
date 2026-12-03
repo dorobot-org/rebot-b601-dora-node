@@ -1,0 +1,18 @@
+# B601-RS hardware: CAN bus, motors and the motor -> joint mapping. Read by b601_rs_node.
+# Motor IDs, models and MIT gains are the Seeed LeRobot plugin's for the RS (lerobot-robot-seeed-b601 1.0.1,
+# SeeedB601RSFollowerConfig), the settings this arm was run with before.
+# joint = direction * motor + offset (rad). direction / offset are UNVERIFIED until bring-up step P1:
+# directions start as the plugin's command directions, offsets at 0 (motor zero = joint zero).
+channel: can0
+control_hz: 50                 # one MIT command per motor per tick
+damp_kd_scale: 1.0             # estop: kp = 0, kd = this * the motor's kd (damped, sinks slowly under gravity)
+max_tracking_error: 0.35       # rad between command and feedback ...
+tracking_breach_ticks: 25      # ... for this many ticks in a row -> estop
+stale_feedback_ticks: 5        # no new feedback from a motor for this many ticks -> estop
+motors:
+  - {joint: joint1, can_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 50.0,  kd: 3.0,  direction: 1.0,  offset: 0.0}
+  - {joint: joint2, can_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0, direction: 1.0,  offset: 0.0}
+  - {joint: joint3, can_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0, direction: -1.0, offset: 0.0}
+  - {joint: joint4, can_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 5.0,  direction: -1.0, offset: 0.0}
+  - {joint: joint5, can_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  direction: -1.0, offset: 0.0}
+  - {joint: joint6, can_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  direction: 1.0,  offset: 0.0}

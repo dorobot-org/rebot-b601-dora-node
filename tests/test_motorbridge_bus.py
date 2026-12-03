@@ -1,0 +1,141 @@
+"""MotorBridgeBus against a stand-in motorbridge module (no CAN): what it puts on the bus in each mode.
+
+RobStride has no "send me a status frame" command (motorbridge's request_feedback is a no-op for it). A motor
+answers a disable frame with one, so with the motors off the bus reads by sending disable; once they are
+enabled, every MIT command is answered and nothing extra is sent.
+"""
+
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from b601_rs_node.bus import MotorBridgeBus
+from b601_rs_node.hwconfig import load_hw_config
+
+HW = load_hw_config(Path(__file__).resolve().parents[1] / "config" / "b601_rs.hw.yaml")
+
+
+class Timeout(RuntimeError):
+    pass
+
+
+class StubMotor:
+    def __init__(self, log, can_id, answers=True):
+        self.log, self.can_id, self.answers = log, can_id, answers
+        self.state = None
+        self.pos = 0.1 * can_id
+
+    def disable(self):
+        self.log.append(("disable", self.can_id))
+        if not self.answers:
+            raise Timeout("control ack timeout")
+        self.state = types.SimpleNamespace(pos=self.pos, vel=0.0, torq=0.0, t_mos=30.0, status_code=0)
+
+    def enable(self):
+        self.log.append(("enable", self.can_id))
+
+    def send_mit(self, *args):
+        self.log.append(("mit", self.can_id))
+
+    def request_feedback(self):
+        self.log.append(("request_feedback", self.can_id))
+
+    def ensure_mode(self, *args):
+        self.log.append(("mode", self.can_id))
+
+    def get_state(self):
+        return self.state
+
+
+class StubController:
+    def __init__(self, log, silent):
+        self.log, self.silent, self.motors = log, silent, []
+
+    def add_robstride_motor(self, can_id, feedback_id, model):
+        m = StubMotor(self.log, can_id, answers=can_id not in self.silent)
+        self.motors.append(m)
+        return m
+
+    def enable_all(self):
+        self.log.append(("enable_all",))
+
+    def disable_all(self):
+        self.log.append(("disable_all",))
+
+    def poll_feedback_once(self):
+        pass
+
+    def close(self):
+        self.log.append(("close",))
+
+
+@pytest.fixture
+def stub(monkeypatch):
+    log, silent = [], set()
+    mod = types.ModuleType("motorbridge")
+    mod.Controller = lambda channel: StubController(log, silent)
+    mod.Mode = types.SimpleNamespace(MIT="MIT")
+    mod.CallError = Timeout
+    monkeypatch.setitem(sys.modules, "motorbridge", mod)
+    return log, silent
+
+
+MOVES = {"enable", "enable_all", "mit", "mode"}
+
+
+def test_read_only_reads_by_disable_and_never_moves(stub):
+    log, _ = stub
+    bus = MotorBridgeBus(HW)
+    bus.open()
+    bus.request_all()
+    bus.poll()
+    states = [bus.state(m.joint) for m in HW.motors]
+    assert all(s is not None and s[3] for s in states)
+    assert [s[0] for s in states] == pytest.approx([0.1 * m.can_id for m in HW.motors])
+    assert {e[0] for e in log} <= {"disable"}
+    assert [e[1] for e in log] == [m.can_id for m in HW.motors]
+
+
+def test_read_only_unanswered_motor_is_not_fresh(stub):
+    log, silent = stub
+    silent.add(3)
+    bus = MotorBridgeBus(HW)
+    bus.open()
+    bus.request_all()  # joint3 never answers: no state at all
+    assert bus.state("joint3") is None
+    assert bus.state("joint2")[3]
+
+
+def test_read_only_old_state_is_not_fresh(stub):
+    log, silent = stub
+    bus = MotorBridgeBus(HW)
+    bus.open()
+    bus.request_all()
+    assert bus.state("joint3")[3]
+    bus.ctrl.motors[2].answers = False  # answered once, then went quiet: the stored state is old
+    bus.request_all()
+    assert bus.state("joint3")[3] is False
+    assert bus.state("joint2")[3] is True
+
+
+def test_enabled_sends_nothing_extra_to_read(stub):
+    log, _ = stub
+    bus = MotorBridgeBus(HW)
+    bus.open()
+    bus.request_all()
+    bus.set_mode_mit()
+    bus.enable_all()
+    log.clear()
+    bus.request_all()
+    assert log == []
+
+
+def test_close_disables(stub):
+    log, _ = stub
+    bus = MotorBridgeBus(HW)
+    bus.open()
+    bus.enable_all()
+    bus.close()
+    assert ("disable_all",) in log and log[-1] == ("close",)

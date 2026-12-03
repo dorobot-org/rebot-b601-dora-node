@@ -1,0 +1,83 @@
+"""dora node: the B601-RS as dora-moveit's robot (in place of mujoco_sim).
+
+Inputs:  tick (dora timer, the control rate), joint_commands (float32[6], rad, from the trajectory executor),
+         estop (any value: latch), release (any value: clear the latch, hold where the arm is)
+Outputs: joint_positions, joint_velocities (float32[6], the arm's joints only, in description order),
+         arm_status (uint8[] JSON {enabled, estop, fault, max_temp_c}, when it changes)
+
+Environment:
+  B601_ENABLE      "1" to power the motors; anything else reads only (default: read only)
+  B601_BUS         "motorbridge" (default) or "fake" (an ideal arm, no hardware)
+  B601_HW_CONFIG   hardware config (default: config/b601_rs.hw.yaml in this repository)
+  ROBOT_DESCRIPTION arm description (default: arms/b601_rs.arm.yaml in this repository)
+"""
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+from b601_rs_node.bus import FakeBus, MotorBridgeBus
+from b601_rs_node.controller import ArmController
+from b601_rs_node.hwconfig import load_hw_config
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def build_controller(env=os.environ):
+    from dora_moveit.description.arm import load_arm_description
+
+    hw = load_hw_config(Path(env.get("B601_HW_CONFIG", REPO / "config" / "b601_rs.hw.yaml")))
+    desc = load_arm_description(Path(env.get("ROBOT_DESCRIPTION", REPO / "arms" / "b601_rs.arm.yaml")))
+    joints = desc.chains[0].joints
+    if tuple(j.name for j in joints) != hw.joints:
+        raise RuntimeError(f"description joints {[j.name for j in joints]} != hardware joints {list(hw.joints)}")
+    if env.get("B601_BUS", "motorbridge") == "fake":
+        bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"])
+    else:
+        bus = MotorBridgeBus(hw)
+    arm = ArmController(bus, hw, [j.lower for j in joints], [j.upper for j in joints],
+                        [j.velocity for j in joints])
+    return arm, env.get("B601_ENABLE") == "1"
+
+
+def main():  # pragma: no cover - needs the dora runtime
+    import pyarrow as pa
+    from dora import Node
+
+    arm, enable = build_controller()
+    arm.start(enable=enable)
+    print(f"[b601_rs] started, motors {'ENABLED (holding)' if enable else 'NOT enabled (read only)'}", flush=True)
+    node = Node()
+    last_status = None
+    try:
+        for event in node:
+            if event["type"] == "STOP":
+                break
+            if event["type"] != "INPUT":
+                continue
+            eid = event["id"]
+            if eid == "joint_commands":
+                if arm.enabled:
+                    arm.set_target(np.asarray(event["value"].to_numpy(), dtype=float))
+            elif eid == "estop":
+                arm.estop("estop input")
+            elif eid == "release":
+                arm.release()
+            elif eid == "tick":
+                q, qd = arm.tick()
+                node.send_output("joint_positions", pa.array(q.astype(np.float32)))
+                node.send_output("joint_velocities", pa.array(qd.astype(np.float32)))
+            status = arm.status()
+            if status != last_status:
+                print(f"[b601_rs] {status}", flush=True)
+                node.send_output("arm_status", pa.array(list(json.dumps(status).encode()), type=pa.uint8()))
+                last_status = status
+    finally:
+        arm.close()
+        print("[b601_rs] motors disabled", flush=True)
+
+
+if __name__ == "__main__":
+    main()

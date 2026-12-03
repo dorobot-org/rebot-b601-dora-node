@@ -1,0 +1,59 @@
+# B601-RS real arm, bring-up steps P3/P4 only (see README): POWERS THE MOTORS AND MOVES THE ARM.
+# Before it: P1 (tools/read_state.py) has confirmed joint order and directions, P2 has checked hold and estop.
+# APP_SCALE scales every target toward home: 0.1 for P3, 1.0 for P4. Keep a hand on the 48 V switch.
+# Run from this directory:  dora run b601_rs_real.yml
+nodes:
+  - id: arm
+    path: ../nodes/b601_rs.py
+    inputs:
+      tick: dora/timer/millis/20
+      joint_commands: trajectory_executor/joint_commands
+    outputs: [joint_positions, joint_velocities, arm_status]
+    env: {B601_BUS: motorbridge, B601_ENABLE: "1"}
+
+  - id: planning_scene
+    path: ../nodes/planning_scene.py
+    inputs:
+      robot_state: arm/joint_positions
+      scene_command: app/scene_command
+      tick: dora/timer/millis/1000
+    outputs: [scene_update, command_result]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}
+
+  - id: planner
+    path: ../nodes/planner.py
+    inputs:
+      plan_request: app/plan_request
+      scene_update: planning_scene/scene_update
+    outputs: [trajectory, plan_status]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, PLANNER_TYPE: simple}
+
+  - id: ik_solver
+    path: ../nodes/ik_solver.py
+    inputs:
+      joint_state: arm/joint_positions
+      ik_request: app/ik_request
+    outputs: [ik_solution, ik_status]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}
+
+  - id: trajectory_executor
+    path: ../nodes/trajectory_executor.py
+    inputs:
+      trajectory: planner/trajectory
+      joint_positions: arm/joint_positions
+      tick: dora/timer/millis/20
+    outputs: [joint_commands, execution_status]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}
+
+  - id: app
+    path: ../apps/joint_moves.py
+    inputs:
+      joint_positions: arm/joint_positions
+      plan_status: planner/plan_status
+      trajectory: planner/trajectory
+      execution_status: trajectory_executor/execution_status
+      ik_solution: ik_solver/ik_solution
+      ik_status: ik_solver/ik_status
+      command_result: planning_scene/command_result
+    outputs: [plan_request, ik_request, scene_command]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, APP_SCALE: "0.1"}

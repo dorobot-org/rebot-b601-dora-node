@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Joint moves through dora-moveit's MoveGroup: home, a few targets, home. Prints the arrival error of each.
+
+APP_SCALE (default 1.0) scales every target toward home: the real arm starts with a small scale.
+"""
+
+import os
+import time
+
+import numpy as np
+
+from dora_moveit.workflow.move_group import MoveGroup
+
+TARGETS = {
+    "a": [0.4, 0.4, 0.5, 0.0, 0.0, 0.0],
+    "b": [-0.4, 0.6, 0.9, 0.3, -0.3, 0.5],
+    "c": [0.0, 0.8, 1.2, -0.3, 0.3, -0.5],
+}
+
+
+def main():
+    scale = float(os.environ.get("APP_SCALE", "1.0"))
+    group = MoveGroup("b601_rs")
+    home = np.zeros(6)
+    results = []
+    for name, goal in [("home", home)] + [(k, home + scale * (np.array(v) - home)) for k, v in TARGETS.items()] + [
+            ("home", home)]:
+        ok = group.go(list(goal), wait=True, timeout=60.0)
+        time.sleep(0.5)
+        q = np.array(group.get_current_joint_values())
+        err = float(np.max(np.abs(q - goal)))
+        results.append((name, ok, err))
+        print(f"[joint_moves] {name}: {'reached' if ok else 'FAILED'}, max joint error {err:.4f} rad, "
+              f"error per joint {np.round(q - goal, 3).tolist()}", flush=True)
+    print(f"[joint_moves] done: {sum(ok for _, ok, _ in results)}/{len(results)} reached, "
+          f"worst error {max(e for _, _, e in results):.4f} rad", flush=True)
+    group.shutdown()
+
+
+if __name__ == "__main__":
+    main()

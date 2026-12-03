@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-b601-rs-dora-node"
+version = "0.1.0"
+description = "dora-moveit robot package for the reBot B601-RS arm (RobStride motors over CAN)"
+requires-python = ">=3.10"
+dependencies = ["dora-rs>=1.1,<2", "numpy", "pyyaml", "motorbridge>=0.5,<0.6"]
+
+[tool.setuptools]
+packages = ["b601_rs_node"]
