@@ -14,10 +14,11 @@ status cadence, truth log) is the node's.
   ``tracking_error:<joint>``) damps instead (kp 0), because the measurement or the control is not to be trusted,
   until ``release``. A release while the last read still reported the fault latches again at once, inside
   ``on_release`` (the status then shows the release ``done`` and the estop still set: never the estop cleared).
-- The first setpoint after start, and after a release that cleared a latch, must be within
-  ``FIRST_SETPOINT_TOLERANCE`` of the measured position on every joint, else it is refused
-  (``setpoint_refused:far_from_measured``) and the arm keeps holding; later setpoints are not checked this way.
-  (dora-moveit's executor may send its first pose wherever the arm is.)
+- Every valid setpoint is followed, the first one after start or release too, however far from the arm (contract
+  item 3; L1's expiry and release scenarios send steps). Speed and acceleration stay within the description's
+  (``ArmController.drive("track")``), and dora-moveit's executor starts every trajectory from the measured
+  position. (An earlier rule refused a first setpoint more than 0.05 rad from the arm: it made L1's expiry check
+  pass without the arm moving and failed its release check.)
 - Read only (``enabled`` False): the state and status are reported as usual (``enabled: false``), setpoints go to
   the core, nothing is sent to the motors.
 """
@@ -28,22 +29,18 @@ from typing import Callable, Optional, Tuple
 
 import numpy as np
 
-from dora_moveit.controller.adapter_core import REFUSED_PREFIX, SetpointAdapterCore
+from dora_moveit.controller.adapter_core import SetpointAdapterCore
 from dora_moveit.controller.messages import (
     DEFAULTS,
     ArmStatus,
     ChainState,
     ContractDefaults,
-    ContractError,
     JointState,
     Setpoint,
     chain_spec,
-    order_by_description,
 )
 
 CYCLE_SLACK = 0.25  # a tick up to this fraction of a period early still starts the next cycle (jitter)
-FIRST_SETPOINT_TOLERANCE = 0.05  # rad
-FAR_FROM_MEASURED = "far_from_measured"
 
 
 def make_core(desc, defaults: ContractDefaults = DEFAULTS) -> SetpointAdapterCore:
@@ -69,25 +66,11 @@ class B601Adapter:
         self._last_cycle: Optional[float] = None
         self._hw_fault = False  # the current latch came from (or met) a hardware fault: damp
         self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
-        self._first = True  # the next followed setpoint is the first since start or release
 
     # ------------------------------------------------------------ contract inputs
 
     def on_setpoint(self, sp: Setpoint, now: float) -> None:
-        if self._first and not self.core.latched:
-            try:
-                q = order_by_description(sp.chains, self.core.spec)[self.chain]
-            except ContractError:
-                q = None  # the core refuses it by name
-            if q is not None and np.all(np.isfinite(q)) and \
-                    float(np.max(np.abs(q - self.arm.q))) > FIRST_SETPOINT_TOLERANCE:
-                self.core.refuse(FAR_FROM_MEASURED, now)
-                return
-        latched = self.core.latched
         self.core.on_setpoint(sp, now)
-        fault = self.core.status(now).fault
-        if not latched and not (fault or "").startswith(REFUSED_PREFIX):  # followed: neither dropped nor refused
-            self._first = False
 
     def refuse(self, reason: str, now: float) -> None:
         """A setpoint the node could not decode."""
@@ -104,7 +87,6 @@ class B601Adapter:
         self.core.on_release(id, now)
         if not (was_latched and not self.core.latched):
             return
-        self._first = True
         if self._read_fault is not None:  # the fault is still there: latch again before anyone sees it released
             self.core.on_fault(self._read_fault, latch=True, now=now)
             return

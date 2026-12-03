@@ -61,7 +61,7 @@ def test_fast_ticks_do_not_speed_up():
     # L1 ticks every 10 ms; the B601 control rate is 50 Hz: one MIT command per motor per control cycle, and the
     # command never moves faster than the description's velocity (measured time, not tick count)
     bus, arm, ad, clock = make()
-    ad.on_setpoint(sp(START), clock())  # the first setpoint: where the arm is (0.05 rad rule)
+    ad.on_setpoint(sp(START), clock())  # first hold where the arm is
     ad.tick(clock())
     clock.sleep(PERIOD)
     ad.tick(clock())
@@ -156,51 +156,42 @@ def test_hold_below_lower_limit_is_not_a_fault():
         assert all(c[3] > 0.0 for c in bus.commands[-6:])
 
 
-def test_first_setpoint_far_from_measured_is_refused():
-    # dora-moveit's executor may send a pose far from the arm on its first tick: refused, the arm holds
+def test_first_setpoint_far_from_measured_is_followed_at_the_description_speed():
+    # contract item 3: the arm moves toward the latest valid setpoint, the first one too (L1 A4 streams a step as
+    # its first setpoint). The tracker keeps it within the description's velocity and acceleration.
     bus, arm, ad, clock = make(start=(0.5, 0.2, 0.3, 0.0, 0.0, 0.0))
     ad.tick(clock())
     clock.sleep(PERIOD)
-    ad.on_setpoint(sp([0.0, 0.2, 0.3, 0.0, 0.0, 0.0]), clock())
-    js, status = ad.tick(clock())
-    assert status.fault == "setpoint_refused:far_from_measured"
-    assert status.estop is None  # refused, not latched
-    assert last_cmd(bus) == pytest.approx([0.5, 0.2, 0.3, 0.0, 0.0, 0.0])
+    target = [0.0, 0.2, 0.3, 0.0, 0.0, 0.0]
+    js, status = cycles(ad, clock, 0.2, setpoint=target)
+    assert status.fault is None and status.estop is None
+    moved = 0.5 - last_cmd(bus)[0]
+    assert 0.0 < moved <= 0.5 * AMAX[0] * (0.2 + PERIOD) ** 2  # from rest: a t^2 / 2 (+ one discrete step)
+    js, status = cycles(ad, clock, 2.0, setpoint=target)
+    assert last_cmd(bus) == pytest.approx(target, abs=1e-6)
 
 
-def test_first_setpoint_near_measured_is_followed_then_later_ones_are_free():
-    bus, arm, ad, clock = make(start=(0.5, 0.2, 0.3, 0.0, 0.0, 0.0))
-    ad.tick(clock())
-    clock.sleep(PERIOD)
-    js, status = cycles(ad, clock, 0.5, setpoint=[0.53, 0.2, 0.3, 0.0, 0.0, 0.0])
-    assert status.fault is None
-    assert last_cmd(bus)[0] == pytest.approx(0.53, abs=1e-6)
-    far = [1.0, 0.2, 0.3, 0.0, 0.0, 0.0]  # 0.47 rad away: no longer the first setpoint
-    js, status = cycles(ad, clock, 2.0, setpoint=far)
-    assert status.fault is None
-    assert last_cmd(bus) == pytest.approx(far, abs=1e-6)
-
-
-def test_first_setpoint_rule_applies_again_after_release():
+def test_first_setpoint_after_release_is_followed():
+    # contract item 13 (L1 A6.release_explicit): after release the arm holds, then follows the next command
+    # (L1 steps 0.1 rad from the measured position); it does not resume the command from before the estop
     bus, arm, ad, clock = make()
     cycles(ad, clock, 0.1, setpoint=START)
     ad.on_estop("test", clock())
     cycles(ad, clock, 0.1)
     ad.on_release("r1", clock())
-    ad.on_setpoint(sp([0.5, 0.2, 0.3, 0.0, 0.0, 0.0], seq=9), clock())
-    js, status = ad.tick(clock())
-    assert status.fault == "setpoint_refused:far_from_measured"
-    assert last_cmd(bus) == pytest.approx(START)
+    step = [0.1, 0.3, 0.4, 0.1, 0.1, 0.1]
+    js, status = cycles(ad, clock, 1.0, setpoint=step)
+    assert status.fault is None and status.estop is None
+    assert last_cmd(bus) == pytest.approx(step, abs=1e-6)
 
 
-def test_refused_first_setpoint_does_not_use_up_the_rule():
+def test_first_setpoint_outside_limits_is_refused_for_the_limits():
     bus, arm, ad, clock = make()
     ad.tick(clock())
-    ad.on_setpoint(sp([0.0, -0.5, 0.3, 0.0, 0.0, 0.0]), clock())  # refused (limits): nothing followed yet
-    ad.on_setpoint(sp([0.4, 0.2, 0.3, 0.0, 0.0, 0.0], seq=2), clock())
     clock.sleep(PERIOD)
+    ad.on_setpoint(sp([0.0, -0.5, 0.3, 0.0, 0.0, 0.0]), clock())
     js, status = ad.tick(clock())
-    assert status.fault == "setpoint_refused:far_from_measured"
+    assert status.fault == "setpoint_refused:limits" and status.estop is None
     assert last_cmd(bus) == pytest.approx(START)
 
 
@@ -375,7 +366,7 @@ def test_release_while_fault_present_is_atomic(fault):
 
 def test_hard_stop_start_first_setpoint_at_limit_is_followed():
     # the real arm rests on its hard stops (joints 2 and 3 read -0.022, lower limit 0); the executor clamps its
-    # start into the limits, so its first setpoint has 0.0 there: within 0.05 rad, inside the limits -> followed
+    # start into the limits, so its first setpoint has 0.0 there: inside the limits -> followed
     start = (0.0, -0.022, -0.022, 0.0, 0.0, 0.0)
     bus, arm, ad, clock = make(start=start)
     ad.tick(clock())
