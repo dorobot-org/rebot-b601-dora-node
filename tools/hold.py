@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Bring-up step P2: power the motors and hold the arm where it is, then estop (damped), then power off.
+"""Bring-up step P2: power the motors and hold the arm where it is, then damp, then power off.
 
 POWERS THE MOTORS. The arm should not move on its own: the hold target is the position read before enabling.
-It prints the tracking error while holding (the largest is the number to look at), then latches an estop: the
-motors go to damping only (kp 0), so the arm sinks slowly under gravity, and it prints how far each joint sank.
-Then it disables the motors (the arm is unpowered: support it, or start from the rest pose).
+It prints the tracking error while holding (the largest is the number to look at); a hardware fault (link lost,
+over temperature, tracking error) ends the hold. Then the motors get damping only (kp 0), so the arm sinks slowly
+under gravity, and it prints how far each joint sank. On exit it keeps damping until the arm is still (at most
+8 s), then disables the motors (the arm is unpowered: support it, or start from the rest pose).
 
 Usage: python tools/hold.py [--hold 5] [--damp 2]   (needs can0 up, see README)
 """
@@ -29,7 +30,7 @@ def _wait_for_lift(arm, min_lift, wait_s, out, sleep):
     steady, ref = 0, None
     for i in range(int(wait_s / READ_PERIOD)):
         sleep(READ_PERIOD)
-        arm.tick()  # motors off: reads only
+        arm.read(arm.clock())  # motors off: reads only
         if arm.q[1] < min_lift:
             steady, ref = 0, None
         elif ref is None or np.max(np.abs(arm.q - ref)) > STEADY_TOL:
@@ -44,7 +45,7 @@ def _wait_for_lift(arm, min_lift, wait_s, out, sleep):
 
 
 def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_lift=None):
-    """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, estop}.
+    """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, damped, fault}.
 
     min_lift: refuse to enable unless joint2 (shoulder) reads at least this (rad): for the lifted-pose test.
     wait_lift: with min_lift, wait up to this many seconds (motors off) for the arm to be lifted and steady.
@@ -61,27 +62,30 @@ def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_li
         arm.enable()
         start = arm.q.copy()
         out(f"enabled, holding at {np.round(start, 4).tolist()}")
-        worst = 0.0
+        worst, fault = 0.0, None
         for i in range(max(1, int(hold_s / dt))):
-            q, _ = arm.tick()
+            fault = arm.read(arm.clock())
+            q = arm.q.copy()
             worst = max(worst, float(np.max(np.abs(q - start))))
-            if arm.estopped:
-                out(f"ESTOP while holding: {arm.status()}")
+            if fault:
+                out(f"FAULT while holding: {fault} ({arm.fault_detail})")
                 break
+            arm.drive("hold", start, arm.clock())
             if i % int(arm.hw.control_hz) == 0:
-                out(f"hold {i * dt:4.1f} s  error {np.round(q - start, 4).tolist()}  {arm.status()}")
+                out(f"hold {i * dt:4.1f} s  error {np.round(q - start, 4).tolist()}  "
+                    f"max temp {np.max(arm.temps):.1f} C")
             sleep(dt)
         out(f"hold: largest error {worst:.4f} rad")
         before = arm.q.copy()
-        arm.estop("hold test: estop")
         for _ in range(max(1, int(damp_s / dt))):
-            arm.tick()
+            arm.drive("damp", None, arm.clock())
             sleep(dt)
+            arm.read(arm.clock())
         sink = arm.q - before
-        out(f"estop (damped) {damp_s} s: moved {np.round(sink, 4).tolist()} rad")
-        return {"start": start, "hold_max_error": worst, "sink": sink, "estop": arm.estopped}
+        out(f"damped {damp_s} s: moved {np.round(sink, 4).tolist()} rad")
+        return {"start": start, "hold_max_error": worst, "sink": sink, "damped": True, "fault": fault}
     finally:
-        arm.close()
+        arm.close()  # damps until still (at most 8 s), then disables
         out("motors disabled")
 
 

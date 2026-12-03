@@ -1,0 +1,410 @@
+"""B601Adapter (contract v1, setpoint mode) on the fake arm: SetpointAdapterCore decides, ArmController carries it out.
+
+Time is injected (``now`` and a FakeClock); nothing here touches CAN.
+"""
+
+import numpy as np
+import pytest
+from conftest import ARM, FakeClock
+
+from b601_rs_node.adapter import B601Adapter, make_core
+from b601_rs_node.bus import FakeBus, MotorBridgeBus
+from b601_rs_node.controller import ArmController
+from b601_rs_node.hwconfig import load_hw_config
+from conftest import REPO
+from dora_moveit.controller.messages import ChainTarget, Setpoint
+from dora_moveit.description.arm import load_arm_description
+
+HW = load_hw_config(REPO / "config" / "b601_rs.hw.yaml")
+DESC = load_arm_description(ARM)
+CHAIN = DESC.chains[0].name
+NAMES = tuple(j.name for j in DESC.chains[0].joints)
+LOWER = np.array([j.lower for j in DESC.chains[0].joints])
+UPPER = np.array([j.upper for j in DESC.chains[0].joints])
+VMAX = np.array([j.velocity for j in DESC.chains[0].joints])
+AMAX = VMAX / 0.5  # the description has no accelerations: full speed in 0.5 s (B4)
+PERIOD = 1.0 / HW.control_hz
+START = (0.0, 0.2, 0.3, 0.0, 0.0, 0.0)
+
+
+def make(start=START, enabled=True, bus=None, gravity=None, **bus_kw):
+    clock = FakeClock()
+    bus = bus or FakeBus(HW, start_joints=start, **bus_kw)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=gravity, clock=clock, sleep=clock.sleep)
+    arm.start(enable=enabled)
+    adapter = B601Adapter(arm, make_core(DESC), CHAIN, enabled, wall=clock)
+    return bus, arm, adapter, clock
+
+
+def sp(q, seq=1, expires_in=0.5):
+    return Setpoint(seq, expires_in, {CHAIN: ChainTarget(NAMES, tuple(float(x) for x in q))})
+
+
+def cycles(adapter, clock, seconds, setpoint=None):
+    """Tick every control period for `seconds`; with `setpoint`, send it before each tick. Returns the last tick."""
+    out = None
+    for _ in range(int(round(seconds / PERIOD))):
+        if setpoint is not None:
+            adapter.on_setpoint(sp(setpoint), clock())
+        out = adapter.tick(clock()) or out
+        clock.sleep(PERIOD)
+    return out
+
+
+def last_cmd(bus):
+    return np.array(bus.last_command_joints())
+
+
+# ---------------------------------------------------------------- control cycle and tracking
+
+def test_fast_ticks_do_not_speed_up():
+    # L1 ticks every 10 ms; the B601 control rate is 50 Hz: one MIT command per motor per control cycle, and the
+    # command never moves faster than the description's velocity (measured time, not tick count)
+    bus, arm, ad, clock = make()
+    ad.on_setpoint(sp(START), clock())  # the first setpoint: where the arm is (0.05 rad rule)
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.tick(clock())
+    start_cmd = last_cmd(bus)
+    target = np.array(START) + np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    for i in range(100):  # 1 s of 10 ms ticks
+        clock.t = 1.0 + i * 0.01
+        n = len(bus.commands)
+        ad.on_setpoint(sp(target, seq=2 + i, expires_in=0.1), clock())
+        out = ad.tick(clock())
+        sent = len(bus.commands) - n
+        assert sent in (0, len(HW.motors))
+        assert (out is None) == (sent == 0)
+        if sent:
+            assert sorted(c[0] for c in bus.commands[-sent:]) == sorted(HW.joints)
+    moved = np.abs(last_cmd(bus) - start_cmd)
+    assert np.all(moved <= VMAX * 1.0 + 1e-6)
+    assert np.all(moved > 0.3)  # it did move toward the target
+
+
+def test_tick_returns_none_between_control_cycles():
+    bus, arm, ad, clock = make()
+    assert ad.tick(0.0) is not None
+    assert ad.tick(0.010) is None
+    assert ad.tick(PERIOD - 0.001) is not None  # 1 ms early still counts as the next cycle
+    assert ad.tick(PERIOD - 0.001 + 0.005) is None
+
+
+def test_accel_limited_from_rest():
+    bus, arm, ad, clock = make()
+    ad.on_setpoint(sp(START), clock())
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.tick(clock())
+    before = last_cmd(bus)
+    clock.sleep(PERIOD)
+    step = np.array(START) + 1.0
+    ad.on_setpoint(sp(step, seq=2), clock())
+    ad.tick(clock())
+    velocity = np.abs(last_cmd(bus) - before) / PERIOD
+    assert np.all(velocity <= AMAX * PERIOD + 1e-9)
+    assert np.all(velocity > 0.0)
+
+
+def test_tracking_reaches_the_target_and_stops_there():
+    bus, arm, ad, clock = make()
+    ad.on_setpoint(sp(START), clock())
+    target = np.array([0.5, 0.6, 0.7, -0.4, 0.3, 0.2])
+    cycles(ad, clock, 3.0, setpoint=target)
+    assert last_cmd(bus) == pytest.approx(target, abs=1e-6)
+    assert arm.q == pytest.approx(target, abs=1e-6)
+
+
+def test_velocity_reported_null():
+    bus, arm, ad, clock = make()
+    js, status = ad.tick(clock())
+    state = js.chains[CHAIN]
+    assert state.velocity is None
+    assert state.names == NAMES
+    assert state.position == pytest.approx(START)
+    assert status.mode == "setpoint" and status.enabled is True and status.fault is None
+
+
+# ---------------------------------------------------------------- start, limits, first setpoint
+
+def test_hold_below_lower_limit_is_not_a_fault():
+    # the arm rests on its hard stops: joints 2 and 3 read -0.022, below the description's lower limit 0
+    start = (0.0, -0.022, -0.022, 0.0, 0.0, 0.0)
+    bus, arm, ad, clock = make(start=start)
+    for _ in range(10):
+        js, status = ad.tick(clock())
+        clock.sleep(PERIOD)
+        assert status.fault is None and status.estop is None
+        assert last_cmd(bus) == pytest.approx(start)
+        assert all(c[3] > 0.0 for c in bus.commands[-6:])
+
+
+def test_first_setpoint_far_from_measured_is_refused():
+    # dora-moveit's executor may send a pose far from the arm on its first tick: refused, the arm holds
+    bus, arm, ad, clock = make(start=(0.5, 0.2, 0.3, 0.0, 0.0, 0.0))
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.on_setpoint(sp([0.0, 0.2, 0.3, 0.0, 0.0, 0.0]), clock())
+    js, status = ad.tick(clock())
+    assert status.fault == "setpoint_refused:far_from_measured"
+    assert status.estop is None  # refused, not latched
+    assert last_cmd(bus) == pytest.approx([0.5, 0.2, 0.3, 0.0, 0.0, 0.0])
+
+
+def test_first_setpoint_near_measured_is_followed_then_later_ones_are_free():
+    bus, arm, ad, clock = make(start=(0.5, 0.2, 0.3, 0.0, 0.0, 0.0))
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    js, status = cycles(ad, clock, 0.5, setpoint=[0.53, 0.2, 0.3, 0.0, 0.0, 0.0])
+    assert status.fault is None
+    assert last_cmd(bus)[0] == pytest.approx(0.53, abs=1e-6)
+    far = [1.0, 0.2, 0.3, 0.0, 0.0, 0.0]  # 0.47 rad away: no longer the first setpoint
+    js, status = cycles(ad, clock, 2.0, setpoint=far)
+    assert status.fault is None
+    assert last_cmd(bus) == pytest.approx(far, abs=1e-6)
+
+
+def test_first_setpoint_rule_applies_again_after_release():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    ad.on_estop("test", clock())
+    cycles(ad, clock, 0.1)
+    ad.on_release("r1", clock())
+    ad.on_setpoint(sp([0.5, 0.2, 0.3, 0.0, 0.0, 0.0], seq=9), clock())
+    js, status = ad.tick(clock())
+    assert status.fault == "setpoint_refused:far_from_measured"
+    assert last_cmd(bus) == pytest.approx(START)
+
+
+def test_refused_first_setpoint_does_not_use_up_the_rule():
+    bus, arm, ad, clock = make()
+    ad.tick(clock())
+    ad.on_setpoint(sp([0.0, -0.5, 0.3, 0.0, 0.0, 0.0]), clock())  # refused (limits): nothing followed yet
+    ad.on_setpoint(sp([0.4, 0.2, 0.3, 0.0, 0.0, 0.0], seq=2), clock())
+    clock.sleep(PERIOD)
+    js, status = ad.tick(clock())
+    assert status.fault == "setpoint_refused:far_from_measured"
+    assert last_cmd(bus) == pytest.approx(START)
+
+
+def test_setpoint_outside_limits_refused_and_holds():
+    # was: rejected and latched in ArmController; the contract refuses it without latching
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    ad.on_setpoint(sp([0.0, -0.5, 0.3, 0.0, 0.0, 0.0], seq=5), clock())
+    js, status = ad.tick(clock())
+    assert status.fault == "setpoint_refused:limits" and status.estop is None
+    assert last_cmd(bus) == pytest.approx(START)
+    js, status = cycles(ad, clock, 0.1, setpoint=START)  # the next valid setpoint clears it
+    assert status.fault is None
+
+
+def test_setpoint_with_wrong_joints_refused():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    bad = Setpoint(7, 0.5, {CHAIN: ChainTarget(NAMES[:5], START[:5])})
+    ad.on_setpoint(bad, clock())
+    js, status = ad.tick(clock())
+    assert status.fault == "setpoint_refused:names"
+    assert last_cmd(bus) == pytest.approx(START)
+
+
+def test_setpoint_just_below_limit_refused_by_core():
+    # within limit_tolerance below a limit: the contract's core refuses it (the clip stays in drive("track"))
+    bus, arm, ad, clock = make(start=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    ad.on_setpoint(sp([0.0, -0.01, 0.0, 0.0, 0.0, 0.0]), clock())
+    js, status = ad.tick(clock())
+    assert status.fault == "setpoint_refused:limits"
+
+
+def test_expired_setpoint_holds_measured():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    target = [0.4, 0.2, 0.3, 0.0, 0.0, 0.0]
+    ad.on_setpoint(sp(target, seq=3, expires_in=0.1), clock())
+    cycles(ad, clock, 0.06)
+    moving = last_cmd(bus)[0]
+    cycles(ad, clock, 0.3)  # the setpoint expired: hold where the arm was measured
+    assert 0.0 < moving < 0.4
+    assert last_cmd(bus)[0] < 0.4 - 1e-3
+    held = last_cmd(bus).copy()
+    cycles(ad, clock, 0.2)
+    assert last_cmd(bus) == pytest.approx(held)
+
+
+# ---------------------------------------------------------------- stop, estop, release
+
+def test_stop_holds_and_confirms():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    target = [0.5, 0.2, 0.3, 0.0, 0.0, 0.0]
+    cycles(ad, clock, 0.4, setpoint=target)
+    at_stop = arm.q.copy()  # measured at the last cycle before the stop
+    ad.on_stop("s1", clock())
+    js, status = ad.tick(clock())
+    assert (status.stop.id, status.stop.state) == ("s1", "issued")
+    js, status = cycles(ad, clock, 0.4)
+    assert (status.stop.id, status.stop.state) == ("s1", "confirmed")
+    assert last_cmd(bus) == pytest.approx(at_stop)
+
+
+def test_estop_holds_in_place_and_release_holds():
+    # B1: a contract estop latches and holds where the arm is (kp as normal), it does not damp
+    bus, arm, ad, clock = make(gravity=lambda q: np.full(6, 1.0))
+    cycles(ad, clock, 0.1, setpoint=START)
+    target = [0.6, 0.5, 0.6, 0.2, 0.2, 0.2]
+    cycles(ad, clock, 0.4, setpoint=target)
+    ad.on_estop("test", clock())
+    at_estop = arm.q.copy()
+    js, status = ad.tick(clock())
+    assert (status.estop.reason, status.estop.state) == ("test", "issued")
+    assert last_cmd(bus) == pytest.approx(at_estop)
+    assert all(c[3] > 0.0 for c in bus.commands[-6:])  # kp as normal
+    assert all(c[5] != 0.0 for c in bus.commands[-6:])  # gravity feedforward kept
+    for i in range(15):  # setpoints during the estop change nothing
+        clock.sleep(PERIOD)
+        ad.on_setpoint(sp(target, seq=100 + i), clock())
+        js, status = ad.tick(clock())
+        assert last_cmd(bus) == pytest.approx(at_estop)
+    assert status.estop.state == "confirmed"  # the fake arm held still for more than 0.2 s
+    clock.sleep(PERIOD)
+    ad.on_release("r1", clock())
+    js, status = ad.tick(clock())
+    assert (status.release.id, status.release.state) == ("r1", "done")
+    assert status.estop is None and status.fault is None
+    assert last_cmd(bus) == pytest.approx(arm.q)
+    assert last_cmd(bus) == pytest.approx(at_estop)  # not the target from before the estop
+    cycles(ad, clock, 0.2)
+    assert last_cmd(bus) == pytest.approx(at_estop)
+
+
+# ---------------------------------------------------------------- hardware faults
+
+def test_link_lost_latches_and_damps():
+    bus, arm, ad, clock = make(gravity=lambda q: np.full(6, 1.0))
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.freeze("joint4")
+    statuses = []
+    for _ in range(HW.stale_feedback_ticks):
+        js, status = ad.tick(clock())
+        statuses.append(status)
+        clock.sleep(PERIOD)
+    assert statuses[-2].fault is None  # 4 stale cycles: not yet
+    status = statuses[-1]
+    assert status.fault == "link_lost"
+    assert status.estop is not None and status.estop.reason == "link_lost"
+    assert all(c[3] == 0.0 and c[4] > 0.0 and c[5] == 0.0 for c in bus.commands[-6:])  # damped, no feedforward
+    ad.on_setpoint(sp(START, seq=50), clock())  # dropped while latched
+    js, status = ad.tick(clock())
+    assert status.fault == "link_lost"
+    assert all(c[3] == 0.0 for c in bus.commands[-6:])
+
+
+def test_missing_motor_is_link_lost_at_once():
+    bus, arm, ad, clock = make()
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    bus.silent.add("joint2")
+    js, status = ad.tick(clock())
+    assert status.fault == "link_lost"
+    assert all(c[3] == 0.0 for c in bus.commands[-6:])
+
+
+def test_release_while_link_down_relatches():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.freeze("joint4")
+    cycles(ad, clock, PERIOD * (HW.stale_feedback_ticks + 1))
+    n = len(bus.commands)
+    ad.on_release("r1", clock())
+    js, status = ad.tick(clock())
+    assert (status.release.id, status.release.state) == ("r1", "done")
+    assert status.fault == "link_lost" and status.estop.reason == "link_lost"
+    assert all(c[3] == 0.0 for c in bus.commands[n:])  # never a hold frame in between
+
+
+def test_over_temperature_fault():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.temps["joint3"] = 71.0
+    js, status = ad.tick(clock())
+    assert status.fault == "over_temperature:joint3"
+    assert status.estop.reason == "over_temperature:joint3"
+    assert all(c[3] == 0.0 for c in bus.commands[-6:])
+    # cooled down, moved by hand while damped: release holds where the arm is now, with kp again
+    bus.temps["joint3"] = 40.0
+    bus.move_by_hand("joint1", 0.25)
+    clock.sleep(PERIOD)
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.on_release("r2", clock())
+    js, status = ad.tick(clock())
+    assert status.fault is None and status.estop is None
+    assert last_cmd(bus)[0] == pytest.approx(0.25)
+    assert bus.last_kp("joint1") > 0.0
+
+
+def test_tracking_error_latches_and_damps():
+    bus, arm, ad, clock = make(stuck=("joint2",))
+    cycles(ad, clock, 0.1, setpoint=START)
+    status = None
+    for i in range(200):
+        ad.on_setpoint(sp([0.0, 1.2, 0.3, 0.0, 0.0, 0.0], seq=10 + i), clock())
+        js, status = ad.tick(clock())
+        clock.sleep(PERIOD)
+        if status.estop is not None:
+            break
+    assert status.fault == "tracking_error:joint2" and status.estop.reason == "tracking_error:joint2"
+    assert all(c[3] == 0.0 for c in bus.commands[-6:])
+
+
+def test_hardware_fault_during_contract_estop_damps():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    ad.on_estop("operator", clock())
+    ad.tick(clock())
+    assert bus.last_kp("joint1") > 0.0  # B1 hold
+    clock.sleep(PERIOD)
+    bus.temps["joint5"] = 80.0
+    js, status = ad.tick(clock())
+    assert status.fault == "over_temperature:joint5"
+    assert status.estop.reason == "operator"  # the first reason stays
+    assert all(c[3] == 0.0 for c in bus.commands[-6:])
+
+
+# ---------------------------------------------------------------- read only
+
+from test_motorbridge_bus import MOVES, FakeCounter, stub  # noqa: E402,F401  (stub is a fixture)
+
+
+def test_read_only_never_moves(stub):
+    log, _ = stub
+    bus, arm, ad, clock = make(enabled=False, bus=MotorBridgeBus(HW, counter=FakeCounter()))
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.on_setpoint(sp([0.1 * m.can_id for m in HW.motors]), clock())
+    ad.tick(clock())
+    ad.on_setpoint(sp([0.1 * m.can_id + 0.3 for m in HW.motors], seq=2), clock())
+    for _ in range(5):
+        clock.sleep(PERIOD)
+        js, status = ad.tick(clock())
+    ad.on_stop("s1", clock())
+    ad.on_estop("x", clock())
+    ad.on_release("r1", clock())
+    ad.on_upstream_lost("joint_setpoint", clock())
+    for _ in range(5):
+        clock.sleep(PERIOD)
+        js, status = ad.tick(clock())
+    arm.close()
+    assert not {e[0] for e in log} & MOVES
+    assert status.enabled is False
+    assert js.chains[CHAIN].position == pytest.approx([0.1 * m.can_id for m in HW.motors])
+
+
+def test_read_only_fake_bus_sends_nothing():
+    bus, arm, ad, clock = make(enabled=False)
+    cycles(ad, clock, 0.2, setpoint=START)
+    ad.on_estop("x", clock())
+    cycles(ad, clock, 0.1)
+    arm.close()
+    assert bus.commands == [] and bus.enable_calls == 0

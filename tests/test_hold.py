@@ -2,13 +2,20 @@
 
 import numpy as np
 import pytest
+from conftest import FakeClock
 
 from b601_rs_node.bus import FakeBus
-from b601_rs_node.controller import ArmController
 from test_motorbridge_bus import HW
 from tools.hold import run
 
 LIM = ([-3.0] * 6, [3.0] * 6, [1.0] * 6)
+
+
+def ArmController(bus, hw, *lim):  # noqa: N802 - the controller on a fake clock (close() damps until still)
+    from b601_rs_node.controller import ArmController as Arm
+
+    clock = FakeClock()
+    return Arm(bus, hw, *lim, clock=clock, sleep=clock.sleep)
 
 
 def test_holds_then_damps_then_disables():
@@ -22,7 +29,21 @@ def test_holds_then_damps_then_disables():
     assert bus.enabled is False
     assert report["hold_max_error"] == pytest.approx(0.0)
     assert np.allclose(report["start"], [0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
-    assert report["estop"] is True
+    assert report["damped"] is True and report["fault"] is None
+
+
+def test_fault_while_holding_stops_the_hold():
+    bus = FakeBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    arm = ArmController(bus, HW, *LIM)
+    lines = []
+
+    def sleep(s):
+        bus.temps["joint2"] = 75.0
+
+    report = run(arm, hold_s=1.0, damp_s=0.1, out=lines.append, sleep=sleep)
+    assert report["fault"] == "over_temperature:joint2"
+    assert any("over_temperature:joint2" in line for line in lines)
+    assert bus.commands[-1][3] == 0.0 and bus.enabled is False
 
 
 def test_no_feedback_refuses_to_enable():
@@ -47,7 +68,7 @@ def test_min_lift_met_enables():
     bus = FakeBus(HW, start_joints=[0.0, 0.5, 0.8, 0.0, 0.0, 0.0])
     arm = ArmController(bus, HW, *LIM)
     report = run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None, min_lift=0.3)
-    assert report["estop"] is True and bus.enable_calls == 1
+    assert report["damped"] is True and bus.enable_calls == 1
 
 
 def test_waits_for_a_steady_lift_before_enabling():

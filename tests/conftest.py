@@ -26,3 +26,16 @@ def hw_variant(directions=None, offsets=None):
         for i, m in enumerate(hw.motors)
     )
     return replace(hw, motors=motors)
+
+
+class FakeClock:
+    """A monotonic clock for tests: ``clock()`` reads it, ``clock.sleep(s)`` advances it."""
+
+    def __init__(self, t: float = 0.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += s

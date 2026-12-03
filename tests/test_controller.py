@@ -1,8 +1,13 @@
-"""ArmController against a fake CAN bus: the safety behaviour the hardware node relies on."""
+"""ArmController (the hardware layer) against a fake CAN bus: read, drive, exit.
+
+Starting, refusing, latching and releasing belong to the contract core (tests/test_adapter.py); what stays here is
+what the hardware layer must do on its own: read and judge the feedback, send what it is told within the joint
+velocity and acceleration, and power down safely.
+"""
 
 import numpy as np
 import pytest
-from conftest import hw_variant
+from conftest import FakeClock, hw_variant
 
 from b601_rs_node.bus import FakeBus
 from b601_rs_node.controller import ArmController
@@ -14,168 +19,205 @@ HW = load_hw_config(REPO / "config" / "b601_rs.hw.yaml")
 LOWER = np.array([-2.5, 0.0, 0.0, -1.39, -1.57, -2.26])
 UPPER = np.array([2.5, 2.96, 3.14, 1.57, 1.57, 2.26])
 VMAX = np.array([1.0, 1.0, 1.0, 1.5, 1.5, 1.5])
+AMAX = VMAX / 0.5
 DT = 1.0 / HW.control_hz
+START = (0.0, 0.2, 0.3, 0.0, 0.0, 0.0)
 
 
-def make(start_joints=(0.0, 0.2, 0.3, 0.0, 0.0, 0.0), **bus_kw):
-    bus = FakeBus(HW, start_joints=start_joints, **bus_kw)
-    return bus, ArmController(bus, HW, LOWER, UPPER, VMAX)
+def make(start_joints=START, hw=HW, bus=None, gravity=None, **kw):
+    clock = FakeClock()
+    bus = bus or FakeBus(hw, start_joints=start_joints)
+    arm = ArmController(bus, hw, LOWER, UPPER, VMAX, gravity=gravity, clock=clock, sleep=clock.sleep, **kw)
+    return bus, arm, clock
 
+
+# ---------------------------------------------------------------- start and read
 
 def test_read_only_never_enables_or_commands():
-    bus, arm = make()
+    bus, arm, clock = make()
     arm.start(enable=False)
-    for _ in range(10):
-        q, _ = arm.tick()
+    for i in range(10):
+        assert arm.read(i * DT) is None
+        arm.drive("hold", np.array(START), i * DT)  # ignored: not enabled
+        arm.drive("track", np.array(START) + 0.1, i * DT)
+        arm.drive("damp", None, i * DT)
     assert bus.enable_calls == 0 and bus.commands == []
-    assert np.allclose(q, [0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
+    assert np.allclose(arm.q, START)
 
 
 def test_enable_holds_measured_position():
-    bus, arm = make()
+    bus, arm, clock = make()
     arm.start(enable=True)
-    arm.tick()
-    first = bus.last_command_joints()
-    assert np.allclose(first, [0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
+    assert np.allclose(bus.last_command_joints(), START)
+    assert all(c[3] > 0.0 for c in bus.commands)
 
 
 def test_mapping_direction_and_offset_round_trip():
     hw = hw_variant(directions=[1, 1, -1, 1, 1, 1], offsets=[0, 0, 0, 0, 0.2, 0])
-    bus = FakeBus(hw, start_joints=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6))
-    arm = ArmController(bus, hw, LOWER, UPPER, VMAX)
+    bus, arm, clock = make(start_joints=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6), hw=hw)
     arm.start(enable=False)
-    q, _ = arm.tick()
-    assert np.allclose(q, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+    arm.read(0.0)
+    assert np.allclose(arm.q, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
     assert bus.motor_pos("joint3") == pytest.approx(-0.3)  # direction -1
     assert bus.motor_pos("joint5") == pytest.approx(0.3)  # offset 0.2
 
 
-def test_step_limited_toward_target():
-    bus, arm = make()
-    arm.start(enable=True)
-    arm.tick()
-    assert arm.set_target([0.0, 0.2, 0.3, 0.0, 0.0, 0.0])  # first command: where the arm is
-    assert arm.set_target([1.0, 0.2, 0.3, 0.0, 0.0, 0.0])
-    arm.tick()
-    assert bus.last_command_joints()[0] == pytest.approx(VMAX[0] * DT)
-
-
-def test_command_outside_limits_rejected_and_latched():
-    bus, arm = make()
-    arm.start(enable=True)
-    arm.tick()
-    assert not arm.set_target([0.0, -0.5, 0.3, 0.0, 0.0, 0.0])
-    assert arm.status()["fault"] and "joint2" in arm.status()["fault"]
-    assert not arm.set_target([0.0, 0.2, 0.3, 0.0, 0.0, 0.0])  # latched until release
-    arm.tick()
-    assert np.allclose(bus.last_command_joints(), [0.0, 0.2, 0.3, 0.0, 0.0, 0.0])  # holds
-
-
-def test_wrong_length_command_rejected():
-    bus, arm = make()
-    arm.start(enable=True)
-    assert not arm.set_target([0.0] * 7)
-
-
-def test_stale_feedback_estops():
-    bus, arm = make()
-    arm.start(enable=True)
-    bus.freeze("joint4")
-    for _ in range(HW.stale_feedback_ticks + 1):
-        arm.tick()
-    s = arm.status()
-    assert s["estop"] and "joint4" in s["fault"]
-    assert bus.last_kp("joint1") == 0.0 and bus.last_kd("joint1") > 0.0
-
-
-def test_tracking_breach_estops():
-    bus, arm = make(stuck=("joint2",))
-    arm.start(enable=True)
-    arm.tick()
-    assert arm.set_target([0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
-    assert arm.set_target([0.0, 1.2, 0.3, 0.0, 0.0, 0.0])
-    for _ in range(200):
-        arm.tick()
-        if arm.status()["estop"]:
-            break
-    assert arm.status()["estop"] and "tracking" in arm.status()["fault"]
-
-
-def test_estop_latched_and_release_reseeds_at_measured():
-    bus, arm = make()
-    arm.start(enable=True)
-    arm.tick()
-    arm.estop("operator")
-    assert not arm.set_target([0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
-    for _ in range(5):
-        arm.tick()
-    assert arm.status()["estop"]
-    bus.move_by_hand("joint1", 0.25)
-    arm.release()
-    arm.tick()
-    assert not arm.status()["estop"] and arm.status()["fault"] is None
-    assert bus.last_command_joints()[0] == pytest.approx(0.25)
-    assert bus.last_kp("joint1") > 0.0
-
-
 def test_start_fails_without_feedback():
-    bus, arm = make(silent=("joint6",))
+    bus = FakeBus(HW, start_joints=START, silent=("joint6",))
+    bus, arm, clock = make(bus=bus)
     with pytest.raises(RuntimeError, match="joint6"):
         arm.start(enable=True)
     assert bus.enable_calls == 0
 
 
-def test_close_only_disables():
-    bus, arm = make()
+def test_stale_feedback_is_link_lost():
+    bus, arm, clock = make()
     arm.start(enable=True)
-    arm.tick()
-    n = len(bus.commands)
-    arm.close()
-    assert bus.disable_calls >= 1 and len(bus.commands) == n
+    bus.freeze("joint4")
+    faults = [arm.read(i * DT) for i in range(HW.stale_feedback_ticks)]
+    assert faults[:-1] == [None] * (HW.stale_feedback_ticks - 1)
+    assert faults[-1] == "link_lost" and "joint4" in arm.fault_detail
 
 
-def test_first_target_far_from_measured_rejected():
-    # dora-moveit's executor sends SAFE_CONFIG on its first tick wherever the arm is: refuse to jump there.
-    bus, arm = make(start_joints=(0.5, 0.2, 0.3, 0.0, 0.0, 0.0))
+def test_missing_feedback_is_link_lost():
+    bus, arm, clock = make()
     arm.start(enable=True)
-    arm.tick()
-    assert not arm.set_target([0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
-    assert "first command" in arm.status()["fault"]
+    bus.silent.add("joint1")
+    assert arm.read(0.0) == "link_lost"
 
 
-def test_first_target_near_measured_accepted_then_free():
-    bus, arm = make(start_joints=(0.5, 0.2, 0.3, 0.0, 0.0, 0.0))
+def test_overtemperature_fault():
+    # P3 with gravity feedforward (2026-12-02): MOS temperature rose 29 -> 36 C in 90 s while holding
+    assert HW.max_temperature_c == pytest.approx(70.0)
+    bus, arm, clock = make()
     arm.start(enable=True)
-    arm.tick()
-    assert arm.set_target([0.51, 0.2, 0.3, 0.0, 0.0, 0.0])
-    assert arm.set_target([1.0, 0.2, 0.3, 0.0, 0.0, 0.0])
+    bus.temps["joint3"] = 70.5
+    assert arm.read(0.0) == "over_temperature:joint3"
+    assert "70.5" in arm.fault_detail
 
 
-def test_command_just_outside_limits_clipped():
-    # P3 (2026-12-02): joints 2 and 3 rest on their stops a little below the URDF's lower limit 0 (-0.022), and
-    # the executor's trajectories start at the measured position. Within limit_tolerance: clipped, not refused.
+def test_tracking_breach_fault():
+    bus = FakeBus(HW, start_joints=START, stuck=("joint2",))
+    bus, arm, clock = make(bus=bus)
+    arm.start(enable=True)
+    target = np.array([0.0, 1.2, 0.3, 0.0, 0.0, 0.0])
+    fault = None
+    for i in range(200):
+        fault = arm.read(i * DT)
+        if fault:
+            break
+        arm.drive("track", target, i * DT)
+    assert fault == "tracking_error:joint2"
+
+
+def test_no_tracking_check_while_damped():
+    bus = FakeBus(HW, start_joints=START, stuck=("joint2",))
+    bus, arm, clock = make(bus=bus)
+    arm.start(enable=True)
+    bus.move_by_hand("joint2", 1.0)  # far from the last hold command
+    for i in range(HW.tracking_breach_ticks + 5):
+        arm.drive("damp", None, i * DT)
+        assert arm.read(i * DT) is None
+
+
+# ---------------------------------------------------------------- drive
+
+def test_track_limited_by_velocity_and_acceleration():
+    bus, arm, clock = make()
+    arm.start(enable=True)
+    target = np.array(START) + 1.0
+    prev, w_prev, fastest = np.array(START), np.zeros(6), np.zeros(6)
+    for i in range(1, 80):
+        arm.drive("track", target, i * DT)
+        cmd = np.array(bus.last_command_joints())
+        w = (cmd - prev) / DT
+        assert np.all(np.abs(w) <= VMAX + 1e-9)
+        assert np.all(np.abs(w - w_prev) <= AMAX * DT + 1e-9)
+        prev, w_prev, fastest = cmd, w, np.maximum(fastest, np.abs(w))
+    assert fastest == pytest.approx(VMAX)  # it reached full speed
+
+
+def test_track_uses_measured_time_not_calls():
+    # the same 0.2 s in 20 calls or in 10: the same distance, within the velocity limit
+    def run(n):
+        bus, arm, clock = make()
+        arm.start(enable=True)
+        for i in range(1, n + 1):
+            arm.drive("track", np.array(START) + 1.0, i * 0.2 / n)
+        return np.array(bus.last_command_joints())
+
+    a, b = run(10), run(20)
+    assert np.all(np.abs(a - np.array(START)) <= VMAX * 0.2 + 1e-9)
+    assert a == pytest.approx(b, abs=0.02)
+
+
+def test_track_dt_clamped_after_a_stall():
+    bus, arm, clock = make()
+    arm.start(enable=True)
+    arm.drive("track", np.array(START) + 1.0, 0.0)
+    before = np.array(bus.last_command_joints())
+    arm.drive("track", np.array(START) + 1.0, 5.0)  # 5 s without a cycle: no jump
+    jump = np.abs(np.array(bus.last_command_joints()) - before)
+    assert np.all(jump <= VMAX * 2 * DT + 1e-9)
+
+
+def test_track_clips_within_limit_tolerance():
+    # P3 (2026-12-02): joints 2 and 3 rest on their stops a little below the URDF's lower limit 0 (-0.022). A
+    # target within limit_tolerance outside a limit is clipped to it; further out it is a programming error
+    # (the contract core refuses such setpoints before they get here).
     assert HW.limit_tolerance == pytest.approx(0.03)
-    bus, arm = make(start_joints=(0.0, -0.022, -0.001, 0.0, 0.0, 0.0))
+    bus, arm, clock = make(start_joints=(0.0, -0.022, -0.001, 0.0, 0.0, 0.0))
     arm.start(enable=True)
-    assert arm.set_target([0.0, -0.022, -0.001, 0.0, 0.0, 0.0])
-    assert arm.fault is None
-    assert arm.target[1] == 0.0 and arm.target[2] == 0.0
-    assert arm.set_target([0.0, 0.05, 0.05, 0.0, 0.0, 0.0])
+    for i in range(1, 60):
+        arm.drive("track", np.array([0.0, -0.02, -0.02, 0.0, 0.0, 0.0]), i * DT)
+    cmd = bus.last_command_joints()
+    assert cmd[1] == pytest.approx(0.0, abs=1e-9) and cmd[2] == pytest.approx(0.0, abs=1e-9)
+    with pytest.raises(ValueError, match="joint2"):
+        arm.drive("track", np.array([0.0, -0.031, 0.0, 0.0, 0.0, 0.0]), 2.0)
+    with pytest.raises(ValueError):
+        arm.drive("track", np.array([0.0] * 7), 2.0)
+    with pytest.raises(ValueError):
+        arm.drive("track", np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0]), 2.0)
 
 
-def test_command_beyond_tolerance_still_refused():
-    bus, arm = make(start_joints=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+def test_track_never_leaves_the_limits_further():
+    bus, arm, clock = make(start_joints=(2.45, 0.2, 0.3, 0.0, 0.0, 0.0))
     arm.start(enable=True)
-    assert not arm.set_target([0.0, -0.031, 0.0, 0.0, 0.0, 0.0])
-    assert "joint2" in arm.fault
+    for i in range(1, 100):
+        arm.drive("track", np.array([2.5, 0.2, 0.3, 0.0, 0.0, 0.0]), i * DT)
+        assert bus.last_command_joints()[0] <= UPPER[0] + 1e-12
+
+
+def test_hold_and_estop_hold_the_target_with_gravity():
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
+    arm.start(enable=True)
+    target = np.array([0.0, -0.022, -0.022, 0.0, 0.0, 0.0])  # a hold may be below a limit (hard stop)
+    for kind in ("hold", "estop"):
+        arm.drive(kind, target, 0.0)
+        assert bus.last_command_joints() == pytest.approx(target)
+        assert all(c[3] > 0.0 and c[5] != 0.0 for c in bus.commands[-6:])
+
+
+def test_damp_drops_feedforward():
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 2.0))
+    arm.start(enable=True)
+    arm.drive("damp", None, 0.0)
+    assert all(c[3] == 0.0 and c[4] > 0.0 and c[5] == 0.0 for c in bus.commands[-6:])
+
+
+def test_none_sends_nothing():
+    bus, arm, clock = make()
+    arm.start(enable=True)
+    n = len(bus.commands)
+    arm.drive("none", None, 0.0)
+    assert len(bus.commands) == n
 
 
 def test_hold_adds_gravity_feedforward_clipped_per_motor():
     hw = hw_variant(directions=[1, 1, -1, 1, 1, 1])
-    bus = FakeBus(hw, start_joints=(0.0, 0.2, 0.3, 0.0, 0.0, 0.0))
-    arm = ArmController(bus, hw, LOWER, UPPER, VMAX, gravity=lambda q: np.array([0.0, 20.0, 6.0, 2.0, -5.0, 0.0]))
+    bus, arm, clock = make(hw=hw, gravity=lambda q: np.array([0.0, 20.0, 6.0, 2.0, -5.0, 0.0]))
     arm.start(enable=True)
-    arm.tick()
+    arm.drive("hold", np.array(START), 0.0)
     tau = {c[0]: c[5] for c in bus.commands[-6:]}
     # joint2 clipped to its RS06 limit 10; joint3 direction -1; joint5 clipped to its RS00 limit 3
     assert tau == pytest.approx({"joint1": 0.0, "joint2": 10.0, "joint3": -6.0, "joint4": 2.0, "joint5": -3.0,
@@ -184,34 +226,96 @@ def test_hold_adds_gravity_feedforward_clipped_per_motor():
 
 def test_gravity_uses_the_measured_position():
     seen = []
-    bus, _ = make(start_joints=(0.0, 0.2, 0.3, 0.0, 0.0, 0.0))
-    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=lambda q: seen.append(np.array(q)) or np.zeros(6))
+    bus, arm, clock = make(gravity=lambda q: seen.append(np.array(q)) or np.zeros(6))
     arm.start(enable=True)
-    arm.tick()
-    assert np.allclose(seen[-1], [0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
-
-
-def test_estop_drops_feedforward():
-    bus, _ = make()
-    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=lambda q: np.full(6, 2.0))
-    arm.start(enable=True)
-    arm.estop("test")
-    arm.tick()
-    assert all(c[3] == 0.0 and c[5] == 0.0 for c in bus.commands[-6:])
+    arm.drive("hold", np.array(START) + 0.01, 0.0)
+    assert np.allclose(seen[-1], START)
 
 
 def test_no_gravity_model_no_feedforward():
-    bus, arm = make()
+    bus, arm, clock = make()
     arm.start(enable=True)
-    arm.tick()
+    arm.drive("hold", np.array(START), 0.0)
     assert all(c[5] == 0.0 for c in bus.commands)
 
 
-def test_overtemperature_estops():
-    # P3 with gravity feedforward (2026-12-02): MOS temperature rose 29 -> 36 C in 90 s while holding
-    assert HW.max_temperature_c == pytest.approx(70.0)
-    bus, arm = make()
+def test_unknown_kind_is_an_error():
+    bus, arm, clock = make()
     arm.start(enable=True)
-    bus.temps["joint3"] = 70.5
-    arm.tick()
-    assert arm.estopped and "joint3" in arm.fault and "70.5" in arm.fault
+    with pytest.raises(ValueError):
+        arm.drive("brake", None, 0.0)
+
+
+# ---------------------------------------------------------------- exit
+
+class SinkingBus(FakeBus):
+    """The fake arm, but damped (kp 0) joint2 sinks at `rate` rad/s until `until` s on `clock`."""
+
+    def __init__(self, hw, start_joints, clock, rate=0.1, until=2.0):
+        super().__init__(hw, start_joints)
+        self.clock, self.rate, self.until = clock, rate, until
+        self._t = None
+        self.disabled_at = None
+
+    def poll(self):
+        super().poll()
+        t = self.clock()
+        if self._t is not None and self.enabled and self._last.get("joint2", (0, 0, 1))[2] == 0.0:
+            moving = max(0.0, min(t, self.until) - self._t)
+            self.pos["joint2"] -= self.rate * moving
+        self._t = t
+
+    def disable_all(self):
+        if self.disabled_at is None:
+            self.disabled_at = self.clock()
+        super().disable_all()
+
+
+def make_sinking(until):
+    clock = FakeClock()
+    bus = SinkingBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=until)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=True)
+    return bus, arm, clock
+
+
+def test_exit_damps_until_still_then_disables():
+    # B3: on exit the arm may be lifted; it is damped down until still (0.005 rad in 0.5 s), then disabled
+    bus, arm, clock = make_sinking(until=2.0)
+    n = len(bus.commands)
+    arm.close()
+    exit_frames = bus.commands[n:]
+    assert exit_frames and all(c[3] == 0.0 and c[4] > 0.0 for c in exit_frames)
+    # still = moved < 0.005 rad within 0.5 s: at 0.1 rad/s the last 0.04 s of sinking count as still
+    assert 2.4 <= bus.disabled_at <= 2.5 + 3 * DT
+    assert bus.motor_pos("joint2") == pytest.approx(1.0 - 0.2, abs=1e-6)
+    assert bus.enabled is False and arm.enabled is False
+
+
+def test_exit_disables_after_8_s_if_never_still():
+    bus, arm, clock = make_sinking(until=1e9)
+    arm.close()
+    assert 8.0 <= bus.disabled_at <= 8.0 + 2 * DT
+    assert bus.enabled is False
+
+
+def test_close_read_only_only_disables():
+    bus, arm, clock = make()
+    arm.start(enable=False)
+    arm.close()
+    assert bus.commands == [] and bus.disable_calls >= 1 and clock() == 0.0
+
+
+class DeadBus(FakeBus):
+    def send_mit(self, *args):
+        raise OSError("socketcan write failed: Network is down")
+
+
+def test_close_survives_a_dead_bus_while_damping(capsys):
+    bus = DeadBus(HW, start_joints=START)
+    bus, arm, clock = make(bus=bus)
+    bus.enable_all()  # enabled as start() would have (whose hold frame would already fail here)
+    arm.enabled = True
+    arm.close()
+    assert bus.enabled is False and arm.enabled is False
+    assert "Network is down" in capsys.readouterr().err

@@ -33,8 +33,31 @@ def test_joint_names_must_match(tmp_path):
 def test_fake_arm_runs_from_home():
     arm, enable = build_controller({"B601_BUS": "fake", "B601_ENABLE": "1"})
     arm.start(enable=enable)
-    q, _ = arm.tick()
-    assert q.tolist() == pytest.approx([0.0] * 6)
+    assert arm.read(0.0) is None
+    assert arm.q.tolist() == pytest.approx([0.0] * 6)
+
+
+def test_legacy_ports_drive_the_adapter():
+    # until Task 3 rewires the node to the contract ports: joint_commands become setpoints of the adapter
+    from b601_rs_node.node import LegacyPorts
+
+    arm, enable = build_controller({"B601_BUS": "fake", "B601_ENABLE": "1"})
+    arm.start(enable=enable)
+    ports = LegacyPorts(arm, enable)
+    target = [0.3, 0.2, 0.1, 0.0, 0.0, 0.0]
+    out = None
+    for i in range(150):
+        ports.joint_commands([0.0] * 6 if i == 0 else target, i * 0.02)
+        out = ports.tick(i * 0.02) or out
+    q, qd, status = out
+    assert q.tolist() == pytest.approx(target, abs=1e-6)
+    assert status["enabled"] is True and status["estop"] is False and status["fault"] is None
+    ports.estop(3.0)
+    q, qd, status = ports.tick(3.02)
+    assert status["estop"] is True
+    ports.release(3.03)
+    q, qd, status = ports.tick(3.04)
+    assert status["estop"] is False
 
 
 def test_gravity_feedforward_on_by_default():

@@ -1,48 +1,73 @@
-"""ArmController: setpoint control of the B601-RS over a bus, with the safety the node relies on.
+"""ArmController: the B601-RS hardware layer. It reads the motors and sends what it is told; it decides nothing.
 
-- start(enable=False) only reads; start(enable=True) holds the measured position (no motion at start).
-- A target outside the joint limits, or of the wrong length, is rejected (never clamped) and latches a fault;
-  the arm holds its last command until release().
-- The first target after start() or release() must be within START_TOLERANCE of the measured position:
-  dora-moveit's executor sends SAFE_CONFIG on its first tick wherever the arm is, and that jump is refused.
-- Each tick the command moves toward the target by at most velocity * dt per joint.
-- Missing feedback or a tracking error beyond the limit latches an estop: every motor gets kp = 0 and a damping
-  kd (the arm sinks slowly under gravity, it does not fall freely). Only release() clears it, re-seeding the
-  command at the measured position.
-- close() only disables the motors.
+What to do (start, refuse, latch, release) is decided by the contract core (``b601_rs_node.adapter``). This layer:
+
+- ``start(enable=False)`` only reads; ``start(enable=True)`` reads every joint first (any missing: it does not
+  enable), then powers the motors and holds the measured position (no motion at start).
+- ``read(now)`` reads once and judges the feedback: ``"link_lost"`` (a motor missing, or no fresh feedback for
+  ``stale_feedback_ticks`` reads in a row), ``"over_temperature:<joint>"`` (above ``max_temperature_c``),
+  ``"tracking_error:<joint>"`` (command and measurement further apart than ``max_tracking_error`` for
+  ``tracking_breach_ticks`` reads in a row, checked only while holding or tracking). ``None``: all well.
+- ``drive(kind, target, now)``: ``hold`` / ``estop`` hold ``target`` (kp as configured, gravity feedforward at
+  the measured position); ``track`` moves the command toward ``target`` with at most the description's velocity
+  and acceleration (none in the description: full speed in ``FULL_SPEED_S``), over the measured time since the
+  last ``drive`` (clamped to ``MAX_DT_PERIODS`` control periods, so a stall does not make a jump); a target
+  within ``limit_tolerance`` outside a joint limit is clipped to it (the arm rests on hard stops a little past
+  the description's limits), further out is a ``ValueError`` (the core refuses such setpoints first); ``damp``:
+  kp 0 and damping only, no feedforward (the arm sinks slowly under gravity); ``none``: nothing. Without
+  ``enable`` nothing is ever sent.
+- ``close()``: if enabled, ``exit_damp`` (damp until still or at most 8 s), then disable. A dead bus (CAN
+  interface down) is reported, not raised.
 """
 
-from typing import Optional
+import sys
+import time
+from collections import deque
+from typing import Callable, Optional
 
 import numpy as np
 
-START_TOLERANCE = 0.05  # rad
+FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
+MAX_DT_PERIODS = 2.0  # the time step of one drive is at most this many control periods
+KINDS = ("hold", "track", "estop", "damp", "none")
+
 
 class ArmController:
-    def __init__(self, bus, hw, lower, upper, max_velocity, gravity=None):
-        """gravity: q (joint space) -> gravity torque (joint space), sent as feedforward while holding; None: none."""
+    def __init__(self, bus, hw, lower, upper, max_velocity, max_acceleration=None, gravity=None,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+        """gravity: q (joint space) -> gravity torque (joint space), sent as feedforward while holding; None: none.
+
+        max_acceleration: per joint (rad/s^2), an entry None (or the whole argument None): velocity / FULL_SPEED_S.
+        clock, sleep: for ``exit_damp`` only (``read`` and ``drive`` are given ``now``).
+        """
         self.bus, self.hw = bus, hw
         self.gravity = gravity
+        self.clock, self.sleep = clock, sleep
         self.lower = np.asarray(lower, dtype=float)
         self.upper = np.asarray(upper, dtype=float)
         self.vmax = np.asarray(max_velocity, dtype=float)
-        self.dt = 1.0 / hw.control_hz
         n = len(hw.motors)
-        if not (len(self.lower) == len(self.upper) == len(self.vmax) == n):
+        acc = [None] * n if max_acceleration is None else list(max_acceleration)
+        if not (len(self.lower) == len(self.upper) == len(self.vmax) == len(acc) == n):
             raise ValueError(f"limits for {len(self.lower)} joints, hardware has {n}")
+        self.amax = np.array([v / FULL_SPEED_S if a is None else float(a) for v, a in zip(self.vmax, acc)])
+        self.period = 1.0 / hw.control_hz
         self.enabled = False
-        self.estopped = False
-        self.fault: Optional[str] = None
-        self.cmd = self.target = None
         self.q = np.zeros(n)
-        self.qd = np.zeros(n)
+        self.qd = np.zeros(n)  # as the motors report it: wrong in scale and sign (README); not used for safety
         self.temps = np.zeros(n)
+        self.cmd: Optional[np.ndarray] = None  # the position last commanded
+        self.fault_detail: Optional[str] = None  # human-readable detail of the last fault read() returned
+        self._w = np.zeros(n)  # the command's velocity while tracking
+        self._s_prev: Optional[np.ndarray] = None  # the target of the previous track cycle
+        self._s_dot = np.zeros(n)  # its velocity, estimated from its changes (fed forward)
+        self._mode = "none"  # the last kind driven
+        self._t_drive: Optional[float] = None
         self._stale = np.zeros(n, dtype=int)
         self._breach = 0
-        self._first = True
 
     # ---------------------------------------------------------------- reading
-    def _read(self):
+    def _poll(self):
         self.bus.request_all()
         self.bus.poll()
         missing = []
@@ -59,6 +84,31 @@ class ArmController:
             self.temps[i] = t_mos
         return missing
 
+    def read(self, now: float) -> Optional[str]:
+        """Read once. Returns the hardware fault (see the module docstring) or None; ``q`` and ``temps`` updated."""
+        missing = self._poll()
+        hw = self.hw
+        stale = [m.joint for m, k in zip(hw.motors, self._stale) if k >= hw.stale_feedback_ticks]
+        if missing or stale:
+            self.fault_detail = (f"no feedback from {', '.join(missing)}" if missing else
+                                 f"no fresh feedback from {', '.join(stale)} for {hw.stale_feedback_ticks} reads")
+            return "link_lost"
+        hot = int(np.argmax(self.temps))
+        if self.temps[hot] > hw.max_temperature_c:
+            self.fault_detail = (f"{hw.motors[hot].joint} {self.temps[hot]:.1f} C "
+                                 f"(above {hw.max_temperature_c} C)")
+            return f"over_temperature:{hw.motors[hot].joint}"
+        if self.enabled and self.cmd is not None and self._mode in ("hold", "track", "estop"):
+            err = np.abs(self.cmd - self.q)
+            worst = int(np.argmax(err))
+            self._breach = self._breach + 1 if err[worst] > hw.max_tracking_error else 0
+            if self._breach >= hw.tracking_breach_ticks:
+                self.fault_detail = f"tracking error {err[worst]:.3f} rad for {self._breach} reads"
+                return f"tracking_error:{hw.motors[worst].joint}"
+        else:
+            self._breach = 0
+        return None
+
     # ---------------------------------------------------------------- lifecycle
     def start(self, enable: bool) -> None:
         self.bus.open()
@@ -72,87 +122,109 @@ class ArmController:
         self.bus.set_mode_mit()
         self.bus.enable_all()
         self.enabled = True
+        self._mode = "hold"
         self._send_hold()
 
     def _seed(self) -> None:
-        missing = self._read()
+        missing = self._poll()
         if missing:
             raise RuntimeError(f"no feedback from {', '.join(missing)}: check power, CAN wiring and motor IDs")
         self._stale[:] = 0
         self.cmd = self.q.copy()
-        self.target = self.q.copy()
 
     def close(self) -> None:
-        self.bus.close()
-        self.enabled = False
+        """If enabled: damp until still (``exit_damp``), then disable. Never raises for a dead bus."""
+        try:
+            if self.enabled:
+                self.exit_damp()
+        except Exception as e:  # noqa: BLE001 - e.g. the CAN interface went down: disable as far as possible
+            print(f"[b601_rs] WARNING: damping on exit failed: {e}", file=sys.stderr, flush=True)
+        finally:
+            self.bus.close()
+            self.enabled = False
+
+    def exit_damp(self, max_s: float = 8.0, still_eps: float = 0.005, still_s: float = 0.5) -> None:
+        """Damp (kp 0) until every joint moved less than ``still_eps`` within ``still_s``, at most ``max_s``."""
+        t0 = self.clock()
+        history = deque([(t0, self.q.copy())])
+        while True:
+            self.drive("damp", None, self.clock())
+            self.sleep(self.period)
+            now = self.clock()
+            self.read(now)  # faults do not matter here: damping is all that is left to do
+            history.append((now, self.q.copy()))
+            while len(history) > 1 and history[1][0] <= now - still_s:
+                history.popleft()
+            if history[0][0] <= now - still_s and all(np.max(np.abs(q - self.q)) < still_eps for _, q in history):
+                return
+            if now - t0 >= max_s:
+                print(f"[b601_rs] WARNING: arm not still after {max_s} s of damping; disabling",
+                      file=sys.stderr, flush=True)
+                return
 
     # ---------------------------------------------------------------- commands
-    def set_target(self, q) -> bool:
-        q = np.asarray(q, dtype=float).reshape(-1)
-        if self.estopped or self.fault is not None or not self.enabled:
-            return False
+    def drive(self, kind: str, target: Optional[np.ndarray], now: float) -> None:
+        """Send one cycle's command (see the module docstring). Without ``enable`` nothing is sent."""
+        if kind not in KINDS:
+            raise ValueError(f"drive: unknown kind {kind!r} (one of {KINDS})")
+        dt = self.period if self._t_drive is None else min(max(now - self._t_drive, 0.0),
+                                                           MAX_DT_PERIODS * self.period)
+        self._t_drive = now
+        if not self.enabled or kind == "none":
+            return
+        if kind == "damp":
+            self._mode = "damp"
+            self._send_damp()
+            return
+        q = self._checked(target, clip=kind == "track")
+        if kind == "track":
+            self._track(q, dt)
+        else:
+            self.cmd = q
+            self._w[:] = 0.0
+        self._mode = kind
+        self._send_hold()
+
+    def _checked(self, target, clip: bool) -> np.ndarray:
+        q = np.asarray(target, dtype=float).reshape(-1)
         if q.shape != self.lower.shape:
-            self.fault = f"command has {q.size} joints, expected {self.lower.size}"
-            return False
-        # Within limit_tolerance of a limit: clipped to it (an arm resting on a hard stop reads a little past the
-        # description's limit, and trajectories start where the arm is). Further out: refused.
+            raise ValueError(f"target has {q.size} joints, expected {self.lower.size}")
+        if not np.all(np.isfinite(q)):
+            raise ValueError("target has a non-finite value")
+        if not clip:
+            return q
         tol = self.hw.limit_tolerance
         bad = [m.joint for m, v, lo, hi in zip(self.hw.motors, q, self.lower, self.upper)
                if not lo - tol <= v <= hi + tol]
-        if bad or not np.all(np.isfinite(q)):
-            self.fault = f"command outside joint limits: {', '.join(bad) or 'non-finite value'}"
-            return False
-        q = np.clip(q, self.lower, self.upper)
-        if self._first:
-            far = float(np.max(np.abs(q - self.q)))
-            if far > START_TOLERANCE:
-                self.fault = (f"first command is {far:.3f} rad from the measured position "
-                              f"(more than {START_TOLERANCE}): refused, the arm holds")
-                return False
-            self._first = False
-        self.target = q
-        return True
+        if bad:
+            raise ValueError(f"target outside joint limits (+{tol} rad): {', '.join(bad)}")
+        return np.clip(q, self.lower, self.upper)
 
-    def estop(self, reason: str) -> None:
-        self.estopped = True
-        if self.fault is None:
-            self.fault = reason
-
-    def release(self) -> bool:
-        if self._read():
-            return False
-        self.cmd = self.q.copy()
-        self.target = self.q.copy()
-        self.estopped = False
-        self.fault = None
-        self._stale[:] = 0
-        self._breach = 0
-        self._first = True
-        return True
-
-    # ---------------------------------------------------------------- control
-    def tick(self):
-        missing = self._read()
-        if not self.enabled:
-            return self.q.copy(), self.qd.copy()
-        stale = [m.joint for m, n in zip(self.hw.motors, self._stale) if n >= self.hw.stale_feedback_ticks]
-        if missing or stale:
-            self.estop(f"no feedback from {', '.join(sorted(set(missing + stale)))}")
-        hot = [f"{m.joint} {t:.1f} C" for m, t in zip(self.hw.motors, self.temps) if t > self.hw.max_temperature_c]
-        if hot:
-            self.estop(f"over temperature (> {self.hw.max_temperature_c} C): {', '.join(hot)}")
-        if not self.estopped:
-            step = np.clip(self.target - self.cmd, -self.vmax * self.dt, self.vmax * self.dt)
-            self.cmd = self.cmd + step
-            err = float(np.max(np.abs(self.cmd - self.q)))
-            self._breach = self._breach + 1 if err > self.hw.max_tracking_error else 0
-            if self._breach >= self.hw.tracking_breach_ticks:
-                self.estop(f"tracking error {err:.3f} rad for {self._breach} ticks")
-        if self.estopped:
-            self._send_damp()
-        else:
-            self._send_hold()
-        return self.q.copy(), self.qd.copy()
+    def _track(self, s: np.ndarray, dt: float) -> None:
+        """Move ``cmd`` toward ``s``: velocity <= vmax, acceleration <= amax; ``s``'s own velocity fed forward."""
+        if self._mode != "track" or self._s_prev is None:  # tracking starts: at rest, no target velocity yet
+            self._w[:] = 0.0
+            self._s_dot[:] = 0.0
+            self._s_prev = s.copy()
+        if dt <= 0.0:
+            return
+        raw = np.clip((s - self._s_prev) / dt, -self.vmax, self.vmax)
+        self._s_dot = 0.5 * self._s_dot + 0.5 * raw
+        self._s_prev = s.copy()
+        e = s - self.cmd
+        # the fastest speed that can still stop at s when braking by amax * dt per cycle (the discrete form of
+        # sqrt(2 a e), which overshoots by up to 0.01 rad at 50 Hz), and no more than reaches s in this cycle
+        a, ae = self.amax, np.abs(e)
+        brake = 0.5 * (-a * dt + np.sqrt((a * dt) ** 2 + 8.0 * a * ae))
+        approach = np.sign(e) * np.minimum(brake, ae / dt)
+        w_des = np.clip(self._s_dot + approach, -self.vmax, self.vmax)
+        self._w = self._w + np.clip(w_des - self._w, -self.amax * dt, self.amax * dt)
+        nxt = self.cmd + self._w * dt
+        # never further outside a limit than the command already is (it may start on a hard stop below one)
+        lo, hi = np.minimum(self.lower, self.cmd), np.maximum(self.upper, self.cmd)
+        clipped = (nxt < lo) | (nxt > hi)
+        self._w[clipped] = 0.0
+        self.cmd = np.clip(nxt, lo, hi)
 
     def _send_hold(self):
         tau = self._gravity_ff()
@@ -170,7 +242,3 @@ class ArmController:
     def _send_damp(self):
         for m in self.hw.motors:
             self.bus.send_mit(m.joint, 0.0, 0.0, 0.0, m.kd * self.hw.damp_kd_scale, 0.0)
-
-    def status(self) -> dict:
-        return {"enabled": self.enabled, "estop": self.estopped, "fault": self.fault,
-                "max_temp_c": float(np.max(self.temps)) if self.temps.size else None}
