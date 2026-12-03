@@ -175,3 +175,18 @@ def test_enabled_fresh_means_a_status_frame_this_tick(stub):
     assert not any(bus.state(m.joint)[3] for m in HW.motors)
     bus.close()
     assert counter.closed
+
+
+def test_close_survives_a_dead_interface(stub, capsys):
+    # 2026-12-02: the USB hub dropped, can0 went down; disable_all raised from close() and hid the real error
+    log, _ = stub
+    bus = MotorBridgeBus(HW, counter=FakeCounter())
+    bus.open()
+
+    def down():
+        raise Timeout("socketcan write failed: Network is down")
+
+    bus.ctrl.disable_all = down
+    bus.close()
+    assert log[-1] == ("close",)
+    assert "Network is down" in capsys.readouterr().err
