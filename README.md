@@ -250,12 +250,15 @@ Rules for every step:
   - a burning smell, grinding or a new loud noise;
   - a `fault=link_lost`, `fault=over_temperature:...` or `fault=tracking_error:...` line, an `ERROR` line,
     `WARNING: the disable did not reach the motors`, or a Python `Traceback`;
+  - `WARNING: no feedback for the 8 s of damping on exit`: the CAN link was lost during the exit damping, and this
+    line is the only sign of it (no `fault=` line follows; the node has stopped). Nothing is known about the arm;
+  - `WARNING: interrupted while damping on exit` (it comes with the `ERROR: closing the arm failed` line);
   - a node or `dora run` that does not end within 15 s of Ctrl-C, or a second Ctrl-C pressed while the arm was
     lifted or moving.
 
   **The direction alone is not a reason**: in L1, joint 1 and the wrist move toward the middle of their range from
   wherever they start, which can be either way (see P7).
-- **Not a cut-at-once: `motors left damping`.** The node prints `[b601_rs] WARNING: arm still sinking after 8 s;
+- **Not a cut-at-once: `arm still sinking after 8 s`.** The node prints `[b601_rs] WARNING: arm still sinking after 8 s;
   motors left damping (kp 0) — support the arm and cut the 48 V once it rests` and then `[b601_rs] WARNING: motors
   left damping (kp 0), not disabled: support the arm and cut the 48 V once it rests`. The motors are still on,
   braking the slow sink. Support the arm (or let it settle onto its stops), cut the 48 V once it rests, switch the
@@ -309,18 +312,22 @@ tail -F $W/{boot,follow,expiry,stop,estop,estop_bad,limits,upstream}/dora.log 2>
 
 ```bash
 grep -hE 'fault=(link_lost|over_temperature|tracking_error)|WARNING|ERROR|did not reach the motors|Traceback' \
-    $W/*/dora.log | grep -v 'left damping'
+    $W/*/dora.log | grep -vE 'arm still sinking after|motors left damping \(kp 0\), not disabled'
 ```
 
-(The `left damping` warnings are excluded: they are handled as in the rules above, not as failures. dora's own
-`WARN ... dropping event` lines are expected and not matched.)
+(Only the two `motors left damping` lines of an arm still sinking after 8 s are excluded: they are handled as in
+the rules above, not as failures. The other exit warnings stay visible: `no feedback for the 8 s of damping on
+exit` and `interrupted while damping on exit` are cut-at-once cases. dora's own `WARN ... dropping event` lines
+are expected and not matched.)
 
 **`--confirm-each`: one Enter per scenario.** Before each scenario the runner prints
 `[l1] [i/N] <scenario>: <what it does>` and waits for Enter. Before pressing Enter:
 
 1. The person at the arm confirms that joints 2 and 3 rest on their stops, and says go. After the previous
-   scenario, its last line in the second terminal is `[b601_rs] motors disabled`. If it was `motors left damping`,
-   the motors still hold the damp frame (kp 0): handle it as in the rules (rest, cut the 48 V, 48 V on) first.
+   scenario, its last line in the second terminal is `[b601_rs] motors disabled`. If it was `motors left damping`
+   after `arm still sinking after 8 s`, the motors still hold the damp frame (kp 0): handle it as in the rules
+   (rest, cut the 48 V, 48 V on) first. After `no feedback for the 8 s of damping on exit` or `interrupted while
+   damping on exit`: cut the 48 V at once and stop the run.
 2. From the second prompt on: the failure grep prints nothing. At the first prompt there are no logs yet.
 
 `q` + Enter, Ctrl-D or Ctrl-C stops the run: no further scenario, no report, exit 130. The prompt is written to
