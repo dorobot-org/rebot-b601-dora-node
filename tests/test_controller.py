@@ -297,7 +297,7 @@ def test_exit_damps_until_still_then_disables():
     # B3: on exit the arm may be lifted; it is damped down until still (0.005 rad in 0.5 s), then disabled
     bus, arm, clock = make_sinking(until=2.0)
     n = len(bus.commands)
-    arm.close()
+    assert arm.close() == "disabled"
     exit_frames = bus.commands[n:]
     assert exit_frames and all(c[3] == 0.0 and c[4] > 0.0 for c in exit_frames)
     # still = moved < 0.005 rad within 0.5 s: at 0.1 rad/s the last 0.04 s of sinking count as still
@@ -306,10 +306,48 @@ def test_exit_damps_until_still_then_disables():
     assert bus.enabled is False and arm.enabled is False
 
 
-def test_exit_disables_after_8_s_if_never_still():
+def test_exit_leaves_damping_if_never_still_after_8_s(capsys):
+    # controller ruling: disabling a still-sinking arm would drop it (RobStride MIT keeps the last frame, so the
+    # damp frame keeps braking): after 8 s the motors are left damping, not disabled, and the operator is told
     bus, arm, clock = make_sinking(until=1e9)
-    arm.close()
-    assert 8.0 <= bus.disabled_at <= 8.0 + 2 * DT
+    n = len(bus.commands)
+    assert arm.close() == "damping"
+    assert bus.disabled_at is None and bus.enabled is True
+    assert 8.0 <= clock() <= 8.0 + 2 * DT
+    assert bus.commands[n:] and all(c[3] == 0.0 and c[4] > 0.0 for c in bus.commands[n:])  # damp frames only
+    assert bus.commands[-1][3] == 0.0  # the last frame on the motors is a damp frame
+    err = capsys.readouterr().err
+    assert ("WARNING: arm still sinking after 8 s; motors left damping (kp 0) — support the arm and cut the 48 V "
+            "once it rests") in err
+
+
+def test_interrupted_exit_leaves_damping():
+    # a KeyboardInterrupt (or SystemExit) while damping: stillness unknown, the motors are left damping
+    bus, arm, clock = make_sinking(until=1e9)
+    calls = []
+
+    def sleep(s):
+        calls.append(s)
+        clock.sleep(s)
+        if len(calls) == 10:
+            raise KeyboardInterrupt
+
+    arm.sleep = sleep
+    with pytest.raises(KeyboardInterrupt):
+        arm.close()
+    assert bus.disabled_at is None and bus.enabled is True and bus.commands[-1][3] == 0.0
+
+
+def test_enable_failing_partway_still_disables_and_says_so():
+    class HalfEnableBus(FakeBus):
+        def enable_all(self):
+            super().enable_all()
+            raise RuntimeError("enable ack timeout on joint4")  # some motors may be on
+
+    bus, arm, clock = make(bus=HalfEnableBus(HW, start_joints=START))
+    with pytest.raises(RuntimeError):
+        arm.start(enable=True)
+    assert arm.close() == "disabled"  # not "never_enabled": enabling was attempted
     assert bus.enabled is False
 
 
@@ -347,24 +385,25 @@ def make_frozen(until, back=1e9):
 
 def test_exit_with_link_lost_damps_the_full_max_s():
     # no fresh feedback: the reading is frozen and looks still while the arm may be sinking: damp for max_s
+    # stillness never confirmed: left damping, not disabled (as for an arm still sinking)
     bus, arm, clock = make_frozen(until=1e9)
-    arm.close()
-    assert 8.0 <= bus.disabled_at <= 8.0 + 2 * DT
+    assert arm.close() == "damping"
+    assert 8.0 <= clock() <= 8.0 + 2 * DT
     assert bus.motor_pos("joint2") < 1.0 - 0.7  # it kept sinking all along, unseen
-    assert bus.enabled is False
+    assert bus.disabled_at is None and bus.enabled is True
 
 
 def test_exit_judges_stillness_again_once_feedback_is_back():
     # frozen until 3.0 s (the arm came to rest at 1.0 s, unseen); then 0.5 s of fresh, still samples
     bus, arm, clock = make_frozen(until=1.0, back=3.0)
-    arm.close()
+    assert arm.close() == "disabled"
     assert 3.5 - DT <= bus.disabled_at <= 3.5 + 3 * DT
 
 
 def test_close_read_only_only_disables():
     bus, arm, clock = make()
     arm.start(enable=False)
-    assert arm.close() is True
+    assert arm.close() == "never_enabled"
     assert bus.commands == [] and bus.disable_calls >= 1 and clock() == 0.0
 
 
@@ -377,19 +416,19 @@ def test_close_survives_a_dead_bus_while_damping(capsys):
     bus = DeadBus(HW, start_joints=START)
     bus, arm, clock = make(bus=bus)
     bus.enable_all()  # enabled as start() would have (whose hold frame would already fail here)
-    arm.enabled = True
-    assert arm.close() is True  # damping failed, the disable (FakeBus.close) still went out
+    arm.enabled = arm.enable_attempted = True
+    assert arm.close() == "disabled"  # damping failed, the disable (FakeBus.close) still went out
     assert bus.enabled is False and arm.enabled is False
     assert "Network is down" in capsys.readouterr().err
 
 
 class NoDisableBus(FakeBus):
-    def close(self):
-        super().close()
+    def close(self, disable=True):
+        super().close(disable)
         return False  # MotorBridgeBus: disable_all failed (e.g. CAN interface down)
 
 
 def test_close_reports_a_disable_that_did_not_go_out():
     bus, arm, clock = make(bus=NoDisableBus(HW, start_joints=START))
-    arm.start(enable=False)
-    assert arm.close() is False
+    arm.start(enable=True)
+    assert arm.close() == "not_disabled"

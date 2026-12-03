@@ -329,7 +329,7 @@ def test_exit_read_only_says_so(monkeypatch, capsys):
 def test_exit_when_the_disable_did_not_reach_the_motors(monkeypatch, capsys):
     from b601_rs_node.bus import FakeBus
 
-    monkeypatch.setattr(FakeBus, "close", lambda self: False)  # e.g. CAN down: disable_all failed
+    monkeypatch.setattr(FakeBus, "close", lambda self, disable=True: False)  # e.g. CAN down: disable_all failed
     run_node(monkeypatch, [tick()])
     captured = capsys.readouterr()
     assert "motors disabled" not in captured.out
@@ -353,3 +353,14 @@ def test_truth_log_closed_even_if_closing_the_arm_raises(monkeypatch, capsys):
     assert closed == [True]
     assert "motors disabled" not in captured.out
     assert "may still be enabled" in captured.err
+
+
+def test_exit_left_damping_says_so(monkeypatch, capsys):
+    from b601_rs_node.controller import ArmController
+
+    monkeypatch.setattr(ArmController, "exit_damp", lambda self, *a, **k: False)  # never still within 8 s
+    node, arm = run_node(monkeypatch, [tick()])
+    captured = capsys.readouterr()
+    assert "motors disabled" not in captured.out
+    assert "motors left damping (kp 0), not disabled" in captured.err
+    assert arm.bus.enabled is True  # left on, damping

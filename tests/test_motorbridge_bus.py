@@ -190,3 +190,17 @@ def test_close_survives_a_dead_interface(stub, capsys):
     assert bus.close() is False  # the disable did not go out
     assert log[-1] == ("close",)
     assert "Network is down" in capsys.readouterr().err
+
+
+def test_close_without_disable_leaves_the_motors_as_they_are(stub):
+    # exit damping not finished: the motors keep the last (damp) frame; neither disable nor controller free
+    # (whether motorbridge's free disables is not known) is called
+    log, _ = stub
+    counter = FakeCounter()
+    bus = MotorBridgeBus(HW, counter=counter)
+    bus.open()
+    bus.enable_all()
+    log.clear()
+    bus.close(disable=False)
+    assert ("disable_all",) not in log and ("close",) not in log
+    assert counter.closed

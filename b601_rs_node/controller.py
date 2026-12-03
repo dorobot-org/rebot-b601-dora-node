@@ -16,8 +16,9 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   the description's limits), further out is a ``ValueError`` (the core refuses such setpoints first); ``damp``:
   kp 0 and damping only, no feedforward (the arm sinks slowly under gravity); ``none``: nothing. Without
   ``enable`` nothing is ever sent.
-- ``close()``: if enabled, ``exit_damp`` (damp until still or at most 8 s), then disable. A dead bus (CAN
-  interface down) is reported, not raised; ``close()`` returns False when the disable could not be sent.
+- ``close()``: if enabled, ``exit_damp`` (damp until still, at most 8 s), then disable; an arm not seen still
+  after 8 s is left damping (kp 0), not disabled (disabling would drop it). A dead bus (CAN interface down) is
+  reported, not raised. It returns what happened (``EXIT_LINES``).
 """
 
 import sys
@@ -30,6 +31,14 @@ import numpy as np
 FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
 MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods (a missed tick + jitter)
 KINDS = ("hold", "track", "estop", "damp", "none")
+# close()'s outcome -> (line for the operator, goes to stderr)
+EXIT_LINES = {
+    "disabled": ("motors disabled", False),
+    "never_enabled": ("read only: the motors were never enabled", False),
+    "not_disabled": ("WARNING: the disable did not reach the motors: they may still be enabled (cut the 48 V)", True),
+    "damping": ("WARNING: motors left damping (kp 0), not disabled: support the arm and cut the 48 V once it "
+                "rests", True),
+}
 
 
 class ArmController:
@@ -53,6 +62,7 @@ class ArmController:
         self.amax = np.array([v / FULL_SPEED_S if a is None else float(a) for v, a in zip(self.vmax, acc)])
         self.period = 1.0 / hw.control_hz
         self.enabled = False
+        self.enable_attempted = False
         self.q = np.zeros(n)
         self.qd = np.zeros(n)  # as the motors report it: wrong in scale and sign (README); not used for safety
         self.temps = np.zeros(n)
@@ -119,6 +129,7 @@ class ArmController:
     def enable(self) -> None:
         """Power the motors (after start): reads again, then holds where the arm is."""
         self._seed()
+        self.enable_attempted = True  # from here on some motors may be on, even if enabling fails partway
         self.bus.set_mode_mit()
         self.bus.enable_all()
         self.enabled = True
@@ -132,23 +143,43 @@ class ArmController:
         self._stale[:] = 0
         self.cmd = self.q.copy()
 
-    def close(self) -> bool:
-        """If enabled: damp until still (``exit_damp``), then disable. Never raises for a dead bus. Returns whether
-        the disable went out (False: the bus reported it could not send it)."""
+    def close(self) -> str:
+        """End: if enabled, damp until still (``exit_damp``), then disable. Returns what happened:
+
+        - ``"disabled"``: the motors were enabled (or enabling was attempted) and the disable went out;
+        - ``"never_enabled"``: read only; the disable went out as a read, nothing was ever powered;
+        - ``"not_disabled"``: the bus could not send the disable (reported); the motors may still be enabled;
+        - ``"damping"``: the arm was not seen still within ``exit_damp``'s ``max_s``: the motors are left
+          enabled with the damp frame (kp 0), because disabling a sinking arm would drop it.
+
+        Never raises for a dead bus (it is reported and the disable is tried). An interrupt (KeyboardInterrupt,
+        SystemExit) while damping leaves the motors damping and is raised again."""
+        disable = True
         try:
             if self.enabled:
-                self.exit_damp()
+                disable = self.exit_damp()
         except Exception as e:  # noqa: BLE001 - e.g. the CAN interface went down: disable as far as possible
             print(f"[b601_rs] WARNING: damping on exit failed: {e}", file=sys.stderr, flush=True)
+        except BaseException:
+            print("[b601_rs] WARNING: interrupted while damping on exit; motors left damping (kp 0) — support the "
+                  "arm and cut the 48 V once it rests", file=sys.stderr, flush=True)
+            self.bus.close(disable=False)
+            raise
+        if not disable:
+            self.bus.close(disable=False)
+            return "damping"
+        try:
+            sent = self.bus.close()
         finally:
-            try:
-                sent = self.bus.close()
-            finally:
-                self.enabled = False
-        return sent is not False
+            self.enabled = False
+        if not self.enable_attempted:
+            return "never_enabled"
+        return "not_disabled" if sent is False else "disabled"
 
-    def exit_damp(self, max_s: float = 8.0, still_eps: float = 0.005, still_s: float = 0.5) -> None:
+    def exit_damp(self, max_s: float = 8.0, still_eps: float = 0.005, still_s: float = 0.5) -> bool:
         """Damp (kp 0) until every joint moved less than ``still_eps`` within ``still_s``, at most ``max_s``.
+        Returns True once still; False if not seen still within ``max_s`` (a warning is printed; the damp frame
+        stays on the motors).
 
         While ``read`` reports ``link_lost`` the reading is frozen (no fresh feedback) and says nothing about
         motion: stillness is not judged and the samples so far are dropped, so without feedback the arm is damped
@@ -163,19 +194,20 @@ class ArmController:
             if fault == "link_lost":
                 history.clear()
                 if now - t0 >= max_s:
-                    print(f"[b601_rs] WARNING: no feedback for the {max_s} s of damping on exit; disabling",
+                    print(f"[b601_rs] WARNING: no feedback for the {max_s:g} s of damping on exit; motors left "
+                          "damping (kp 0) — support the arm and cut the 48 V once it rests",
                           file=sys.stderr, flush=True)
-                    return
+                    return False
                 continue
             history.append((now, self.q.copy()))
             while len(history) > 1 and history[1][0] <= now - still_s:
                 history.popleft()
             if history[0][0] <= now - still_s and all(np.max(np.abs(q - self.q)) < still_eps for _, q in history):
-                return
+                return True
             if now - t0 >= max_s:
-                print(f"[b601_rs] WARNING: arm not still after {max_s} s of damping; disabling",
-                      file=sys.stderr, flush=True)
-                return
+                print(f"[b601_rs] WARNING: arm still sinking after {max_s:g} s; motors left damping (kp 0) — "
+                      "support the arm and cut the 48 V once it rests", file=sys.stderr, flush=True)
+                return False
 
     # ---------------------------------------------------------------- commands
     def drive(self, kind: str, target: Optional[np.ndarray], now: float) -> None:

@@ -13,7 +13,8 @@ What the arm does is decided by dora-moveit's ``SetpointAdapterCore`` and carrie
 estop (``malformed_estop``), a bad ``release`` is ignored with a message. The end of ``joint_setpoint`` or
 ``estop`` (``INPUT_CLOSED``, or the upstream node failed) is a stop with id ``upstream_lost:<port>``.
 
-On dora's STOP the node damps the arm until still (at most 8 s), then disables the motors. dora 1.1 sends SIGTERM
+On dora's STOP the node damps the arm until still (at most 8 s), then disables the motors; an arm still
+sinking after 8 s is left damping (kp 0), not disabled. dora 1.1 sends SIGTERM
 10 s after its STOP and SIGKILL 5 s later; a second Ctrl-C on ``dora run`` kills the node at once.
 
 Environment:
@@ -37,7 +38,7 @@ from typing import Callable, Optional, Tuple
 
 from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
-from b601_rs_node.controller import ArmController
+from b601_rs_node.controller import EXIT_LINES, ArmController
 from b601_rs_node.hwconfig import load_hw_config
 
 REPO = Path(__file__).resolve().parents[1]
@@ -205,10 +206,9 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
             if not ports.handle(event):
                 break
     finally:
-        was_enabled = arm.enabled
         try:
-            # if the motors were enabled: damp until still (at most 8 s), then disable; else only disable
-            disabled = arm.close()
+            # if the motors were enabled: damp until still (at most 8 s), then disable; not still: leave damping
+            outcome = arm.close()
         except BaseException:
             print("[b601_rs] ERROR: closing the arm failed: the motors may still be enabled (cut the 48 V)",
                   file=sys.stderr, flush=True)
@@ -216,14 +216,8 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
         finally:
             if ports is not None:
                 ports.close()
-        if not was_enabled:
-            print("[b601_rs] read only: the motors were never enabled", flush=True)
-        elif disabled:
-            print("[b601_rs] motors disabled", flush=True)
-        else:
-            print("[b601_rs] WARNING: the disable did not reach the motors: they may still be enabled (cut the "
-                  "48 V)", file=sys.stderr, flush=True)
-
+        text, warn = EXIT_LINES[outcome]
+        print(f"[b601_rs] {text}", file=sys.stderr if warn else sys.stdout, flush=True)
 
 if __name__ == "__main__":
     main()

@@ -93,8 +93,16 @@ class MotorBridgeBus:
     def send_mit(self, joint: str, pos: float, vel: float, kp: float, kd: float, tau: float) -> None:
         self.motors[joint].send_mit(pos, vel, kp, kd, tau)
 
-    def close(self) -> bool:
-        """Disable every motor and close. Returns False when the disable could not be sent (it is reported)."""
+    def close(self, disable: bool = True) -> bool:
+        """Disable every motor and close. Returns False when the disable could not be sent (it is reported).
+
+        ``disable=False`` (exit damping not finished): the motors keep their last frame. Only our raw socket is
+        closed; neither ``disable_all`` nor the controller's free is called (whether motorbridge's free disables
+        the motors is not known), the process exit releases the rest."""
+        if not disable:
+            if self._counter is not None:
+                self._counter.close()
+            return True
         sent = True
         if self.ctrl is not None:
             try:
@@ -160,8 +168,9 @@ class FakeBus:
         self.commands.append((joint, pos, vel, kp, kd, tau))
         self._last[joint] = (pos, vel, kp, kd, tau)
 
-    def close(self):
-        self.disable_all()
+    def close(self, disable=True):
+        if disable:
+            self.disable_all()
         return True
 
     # test helpers

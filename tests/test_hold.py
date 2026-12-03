@@ -63,6 +63,7 @@ def test_min_lift_refuses_to_enable_at_rest():
     with pytest.raises(RuntimeError, match="joint2"):
         run(arm, hold_s=0.1, damp_s=0.1, out=lines.append, sleep=lambda s: None, min_lift=0.3)
     assert bus.enable_calls == 0
+    assert "motors disabled" not in lines and any("never enabled" in line for line in lines)
 
 
 def test_min_lift_met_enables():
@@ -99,8 +100,8 @@ def test_wait_lift_times_out_without_enabling():
 
 def test_says_when_the_disable_did_not_reach_the_motors():
     class NoDisableBus(FakeBus):
-        def close(self):
-            super().close()
+        def close(self, disable=True):
+            super().close(disable)
             return False  # MotorBridgeBus: disable_all failed (e.g. CAN interface down)
 
     bus = NoDisableBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
