@@ -97,7 +97,7 @@ sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up
 | P1 read | no | `python tools/read_state.py --seconds 60`, then `python tools/pose_check.py` | All six answer; the angles at rest are near 0. Then pose the arm by hand (every joint away from zero; hold it, joints 2 and 3 fall back unpowered) and run `pose_check.py`: the model rendered at the angles read (`build/p1/pose_check.png`) must look like the arm. A joint bent the other way: flip its `direction`. |
 | P2 hold | yes | `python tools/hold.py --hold 5 --damp 2` | No motion when enabling; hold error under 0.02 rad; no estop while holding; the damped sink is slow. |
 | P3 small moves | yes | `dataflows/b601_rs_real.yml` with `APP_SCALE: "0.1"` | `5/5 reached`, no estop. |
-| P4 full moves | yes | the same with `APP_SCALE: "1.0"` | `5/5 reached`, no estop. |
+| P4 full moves | yes | `dataflows/b601_rs_real_full.yml` (`APP_SCALE: "1.0"`) | `5/5 reached`, no estop. |
 
 
 ## Known limits
