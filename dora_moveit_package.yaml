@@ -15,8 +15,8 @@ verified:
       picture), P2 hold at rest and lifted, P3 small moves 5/5 within 0.02 rad, P4 full moves: all executed,
       no fault or estop, arrival within 0.04 rad (lag in the direction of travel; 0.02 not met)
     report: README.md#bring-up-on-the-real-arm
-  # contract v1 (arm controller contract 1.0). package_commit is the commit whose node code ran the L1 checks; the
-  # commit that adds this record changes only the README, this file and the P5 read-only flow (no node code)
+  # contract v1 (arm controller contract 1.0) on dora-moveit 7cb5778, kept as history (superseded by the next
+  # record). package_commit is the commit whose node code ran the L1 checks
   - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 7cb5778}   # branch feat/a2-controller-contract (not yet pushed)
     package_commit: 86a90ff
     date: 2026-12-03
@@ -24,6 +24,17 @@ verified:
       fake arm and simulation: L1 PASS (default tolerances); fake arm from the hard-stop rest pose: L1 PASS
       except A7.limits_refused, which fails on the start reading (the arm rests 0.022 rad below joint 2's
       lower limit and never moves; the refusal is reported); real arm: pending (P5-P8)
+    report: README.md#l1-conformance
+  # contract v1 on dora-moveit 302acb1 (executor plans from the hard-stop rest pose; A7 judged beyond the start
+  # reading; A4 needs the arm to follow). package_commit: the node code that ran (the commit adding this record
+  # changes only the README and this file)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 302acb1}   # branch feat/a2-controller-contract (not yet pushed)
+    package_commit: 7633a35
+    date: 2026-12-03
+    levels: >-
+      fake arm, fake arm from the hard-stop rest pose (joints 2 and 3 at -0.022) and simulation: L1 PASS
+      (default tolerances); fake dataflow from the rest pose: joint moves 5/5 and stop / estop / release probe
+      PASS; real arm: pending (P5-P8)
     report: README.md#l1-conformance
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
