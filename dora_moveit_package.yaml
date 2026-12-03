@@ -25,10 +25,12 @@ verified:
       except A7.limits_refused, which fails on the start reading (the arm rests 0.022 rad below joint 2's
       lower limit and never moves; the refusal is reported); real arm: pending (P5-P8)
     report: README.md#l1-conformance
-  # contract v1 on dora-moveit 302acb1 (executor plans from the hard-stop rest pose; A7 judged beyond the start
-  # reading; A4 needs the arm to follow). package_commit: the node code that ran (the commit adding this record
-  # changes only the README and this file)
-  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 302acb1}   # branch feat/a2-controller-contract (not yet pushed)
+  # contract v1 on dora-moveit d484024 (executor plans from the hard-stop rest pose; A7 judged beyond the start
+  # reading; A4 needs the arm to follow; --confirm-each). The fake-from-hard-stops L1 ran on d484024; fake, sim and
+  # the fake flow ran on 302acb1: the commits between change only the L1 runner's signal handling and prompts and
+  # A7 for a start reading past a limit, none of which applies to runs starting inside the limits.
+  # package_commit: the node code that ran (later commits change only the README and this file)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: d484024}   # branch feat/a2-controller-contract (not yet pushed)
     package_commit: 7633a35
     date: 2026-12-03
     levels: >-

@@ -15,7 +15,7 @@ against each of them. dora-moveit itself is not changed.
 
 **Status (2026-12-03).**
 
-- On the contract (this version, with dora-moveit 302acb1): dora-moveit's L1 conformance checks pass on the fake
+- On the contract (this version, with dora-moveit 302acb1 and d484024): dora-moveit's L1 conformance checks pass on the fake
   arm started at `home`, on the fake arm started at the real arm's rest reading (joints 2 and 3 at -0.022, on
   their hard stops), and in simulation; the fake dataflow from that rest reading moves 5/5 and passes the stop /
   estop / release probe (see [L1 conformance](#l1-conformance)). On the real arm the contract node has not run
@@ -25,9 +25,10 @@ against each of them. dora-moveit itself is not changed.
 
 ## Setup
 
-Python 3.10+, a dora-moveit checkout at commit **302acb1 or later** (arm controller contract 1.0; 302acb1 is the
-first commit whose executor plans from the hard-stop rest pose, whose L1 judges an arm resting past a limit, and
-whose L1 runner stops the adapter gracefully on Ctrl-C), and a checkout of the vendor repository
+Python 3.10+, a dora-moveit checkout at commit **d484024 or later** (arm controller contract 1.0; its executor
+plans from the hard-stop rest pose (from 302acb1), its L1 judges an arm resting up to 0.05 rad past a limit, its
+L1 runner stops the adapter gracefully on Ctrl-C, SIGTERM or SIGHUP, and `--confirm-each` waits for Enter before
+every scenario: needed for the real-arm L1 steps), and a checkout of the vendor repository
 [reBotArm_control_py](https://github.com/vectorBH6/reBotArm_control_py) (the URDF and meshes come from there; they
 are not copied into this repository).
 
@@ -174,12 +175,13 @@ Each takes about a minute (eight `dora run`s, one per scenario). The runner prin
 `level: L1 PASS|FAIL`; the report is `<work>/report.json`, and each scenario's dora output (the node's lines
 included) is in `<work>/<scenario>/dora.log`, not on the terminal.
 
-Results (2026-12-03, dora-moveit 302acb1, this package at 7633a35, default tolerances):
+Results (2026-12-03, this package at 7633a35, default tolerances; dora-moveit 302acb1, the fake arm from the hard
+stops again on d484024):
 
 | Run | Level | Notes |
 |---|---|---|
 | fake arm from `home` | **L1 PASS** | every check PASS (`A3.traj_arrival` SKIP: trajectory mode only); A4 moved 0.25 rad toward the step before the expiry stopped it; A7 refused as `setpoint_refused:limits` |
-| fake arm from the hard stops | **L1 PASS** | as above; A7 "started past a limit (joint2 -0.0220, joint3 -0.0220), judged beyond that reading" |
+| fake arm from the hard stops | **L1 PASS** (302acb1 and d484024) | as above; A7 "started past a limit (joint2 -0.0220, joint3 -0.0220), judged beyond that reading" (d484024 excuses at most 0.05 rad past a limit) |
 | simulation | **L1 PASS** | every check PASS (`A3.traj_arrival` SKIP); `A2.velocity_honest` judged dora-mujoco's reported velocities (893 moving samples within 0.5-2 x truth); A4 moved 0.24 rad toward the step; stop and estop confirmed after 0.03 s |
 
 Also from the hard stops, the fake dataflow with the probe (`APP_PROBE=1 B601_FAKE_START=0,-0.022,-0.022,0,0,0
@@ -210,7 +212,7 @@ dataflow from the hard stops reached 0/5 (`waypoint_out_of_limits`). dora-moveit
   later. **A second Ctrl-C kills the node at once**: if it was damping, the motors keep the damp frame (enabled,
   kp 0); if the arm was moving, the motors stay enabled holding or tracking the last command, with no temperature,
   feedback or tracking supervision, until the 48 V is cut.
-- **Ctrl-C under the L1 runner** (`run.py`): press Ctrl-C once. The runner sends `dora run` one SIGINT (the node
+- **Ctrl-C under the L1 runner** (`run.py`; SIGTERM and SIGHUP take the same path): press Ctrl-C once. The runner sends `dora run` one SIGINT (the node
   damps and disables as on any exit), waits up to 15 s, starts no further scenario, writes no report and exits
   with code 130 (`interrupted: no further scenario started, no report written`). Further Ctrl-C presses are
   ignored while it waits; after 15 s it terminates `dora run`. If anything looks wrong, the 48 V switch is the
@@ -261,13 +263,29 @@ only `b601_rs_real_full.yml` (P4's) is run again, in P8.
 
 ### P5-P8: the contract node on the real arm
 
-L1 on the real arm uses the real bus, the motors on and the real arm's arrival tolerance (`$L1` as in
-[L1 conformance](#l1-conformance)):
+L1 on the real arm uses the real bus, the motors on, the real arm's arrival tolerance and `--confirm-each` (`$L1`
+as in [L1 conformance](#l1-conformance)):
 
 ```bash
 L1="python <dora-moveit>/tools/conformance/arm_l1/run.py"
-REAL="--adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.yaml --env B601_BUS=motorbridge --env B601_ENABLE=1 --set arrival_tolerance=0.04"
+REAL="--adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.yaml --env B601_BUS=motorbridge --env B601_ENABLE=1 --set arrival_tolerance=0.04 --confirm-each"
 ```
+
+**`--confirm-each`: one Enter per scenario.** Before each scenario the runner prints
+`[l1] [i/N] <scenario>: <what it does>` and waits for Enter. Before pressing Enter:
+
+1. The person at the arm confirms that the arm rests on its stops (the previous scenario's exit damping has
+   ended; a node may still be damping the motors) and says go.
+2. The scenario logs so far are clean: in another terminal (prepared shell, repository root) this prints nothing:
+
+   ```bash
+   grep -hE 'fault=(link_lost|over_temperature|tracking_error)|WARNING|ERROR|did not reach the motors|left damping|Traceback' \
+       build/real/<step>/*/dora.log
+   ```
+
+`q` + Enter, Ctrl-D or Ctrl-C stops the run: no further scenario, no report, exit 130. The prompt is written to
+stderr and needs the terminal on stdin: do not redirect or pipe the runner's output (no `2>&1`, no `| tee`);
+without a terminal the runner refuses the flag (exit 2).
 
 During every L1 run the node's lines go to the scenario logs, not to the terminal. **Follow them in a second
 terminal** (same prepared shell, repository root), started before the run, with `<step>` the run's `--work`
@@ -301,7 +319,7 @@ and `upstream` interrupt the ramp at its middle, at that peak speed, about half-
 |---|---|---|---|
 | P5 read through the node | no | `cd dataflows && dora run b601_rs_read.yml --stop-after 10s` | `[print_state]` lines with all six joints, near 0 at rest (joints 2 and 3 about -0.022), `enabled=False`, no fault; at the end `read only: the motors were never enabled` |
 | P6 L1, powered, no motion | yes | Three runs, each its own go: `$L1 $REAL --work build/real/p6-a1 --only A1`, `$L1 $REAL --work build/real/p6-a2-state --only A2.state_rate`, `$L1 $REAL --work build/real/p6-a2-status --only A2.status_rate` (each runs only the 3 s `boot` scenario; `--only A2` would run every scenario) | Each `level: L1 PASS (overridden: arrival_tolerance=0.04) (partial: --only ...)`; the arm does not move; each ends with `[b601_rs] motors disabled` in the log; the grep prints nothing |
-| P7 L1, motion | yes | One at a time, each its own go: `$L1 $REAL --work build/real/p7-<x> --only <x>` for `A3`, `A4`, `A5`, `A6`, `A7`, `A8`; once all pass, the whole L1 in one run: `$L1 $REAL --work build/real/p7-all` | Each PASS and the grep prints nothing. See below for what each does |
+| P7 L1, motion | yes | One at a time, each its own go: `$L1 $REAL --work build/real/p7-<x> --only <x>` for `A3`, `A4`, `A5`, `A6`, `A7`, `A8`; once all pass, the whole L1 in one run: `$L1 $REAL --work build/real/p7-all` (with `--confirm-each`, from `$REAL`: this full run is the real-arm L1 record) | Each PASS and the grep prints nothing. See below for what each does |
 | P8 moves through the gate | yes | `cd dataflows && dora run b601_rs_real_full.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `APP_PROBE=1 dora run b601_rs_real_full.yml` | First: `done: 5/5 reached`. With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warning) |
 
 P7, run by run:
@@ -311,10 +329,10 @@ P7, run by run:
 | `--only A3` | follow | The full ramp to the target above (lifts to joints 2/3 about +0.6), holds 1.2 s, then the exit damping lowers it slowly (B3: about 0.1 rad/s, a few seconds) |
 | `--only A4` | expiry | A step toward the same target, streamed 0.3 s: the command accelerates (2 rad/s^2 joints 1-3, 3 rad/s^2 joints 4-6) for about 0.4 s and stops when the last setpoint expires (on the fake arm 0.17 rad on joints 1-3, 0.25 rad on joints 4-6) |
 | `--only A5` | stop | The ramp, stopped at its middle at peak speed; holds 1.2 s; exit damping |
-| `--only A6` | estop, estop_bad | **Two scenarios under one go: two lifts and two exit dampings.** estop: the ramp, estop at its middle (the arm stops in place, B1, and stays while 1 s of further commands are dropped), release, then a 0.1 rad move of every joint toward the middle of its range, held 1.2 s. estop_bad: the same up to the estop (sent as bytes that are not JSON), ends 0.2 s after it is confirmed |
+| `--only A6` | estop, estop_bad | **Two scenarios, two lifts and two exit dampings** (each scenario after its own Enter). estop: the ramp, estop at its middle (the arm stops in place, B1, and stays while 1 s of further commands are dropped), release, then a 0.1 rad move of every joint toward the middle of its range, held 1.2 s. estop_bad: the same up to the estop (sent as bytes that are not JSON), ends 0.2 s after it is confirmed |
 | `--only A7` | limits | One setpoint stream with joint 2 at -0.1 (0.1 past its lower limit), the others where they are: refused as a whole (`setpoint_refused:limits`), **no motion** |
 | `--only A8` | upstream | The ramp; at its middle the probe exits: the node stops the arm (`upstream_lost`) and holds until the run ends a few seconds later; exit damping |
-| full run | all 8 | The eight scenarios back to back, about 1-2 minutes, all powered, **with no rest-pose check between them**: each starts wherever the previous exit damping left the arm. If a scenario ends with `motors left damping`, the next one's start reads the motors by sending disable, which switches them off: support the arm |
+| full run | all 8 | The eight scenarios one after the other, all powered, each started by Enter (about 1-2 minutes of motion, plus the pauses). Before each Enter: the arm rests on its stops and the grep is clean (see `--confirm-each` above). A scenario that ended with `motors left damping` leaves the motors on: wait until the arm rests before Enter, because the next scenario's start reads the motors by sending disable, which switches them off. This run's `report.json` (with `"confirm_each": true`) is the real-arm L1 record |
 
 Records of the real-arm steps go to `build/real/<step>/` (`build/` is not in git) and into this README.
 
