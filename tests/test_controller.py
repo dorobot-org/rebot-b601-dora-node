@@ -432,3 +432,33 @@ def test_close_reports_a_disable_that_did_not_go_out():
     bus, arm, clock = make(bus=NoDisableBus(HW, start_joints=START))
     arm.start(enable=True)
     assert arm.close() == "not_disabled"
+
+
+class InterruptOnceBus(SinkingBus):
+    """A KeyboardInterrupt arrives inside the first damp frame, after `after` motors got theirs."""
+
+    def __init__(self, *args, after=2, **kw):
+        super().__init__(*args, **kw)
+        self.after, self.fired, self._damp_sent = after, False, 0
+
+    def send_mit(self, joint, pos, vel, kp, kd, tau):
+        if kp == 0.0 and not self.fired:
+            if self._damp_sent == self.after:
+                self.fired = True
+                raise KeyboardInterrupt
+            self._damp_sent += 1
+        super().send_mit(joint, pos, vel, kp, kd, tau)
+
+
+@pytest.mark.parametrize("after", [0, 2, 5])
+def test_interrupt_inside_the_damp_frame_still_damps_every_motor(after):
+    # the warning says kp 0: every motor must have the damp frame, not some still on their hold frame (kp > 0)
+    clock = FakeClock()
+    bus = InterruptOnceBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=1e9, after=after)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=True)
+    with pytest.raises(KeyboardInterrupt):
+        arm.close()
+    assert bus.fired
+    assert all(bus.last_kp(j) == 0.0 for j in HW.joints)
+    assert bus.enabled is True and bus.disabled_at is None

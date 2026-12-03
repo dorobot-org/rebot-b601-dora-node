@@ -161,6 +161,10 @@ class ArmController:
         except Exception as e:  # noqa: BLE001 - e.g. the CAN interface went down: disable as far as possible
             print(f"[b601_rs] WARNING: damping on exit failed: {e}", file=sys.stderr, flush=True)
         except BaseException:
+            try:  # the interrupt may have come before or inside a damp frame: make sure every motor has it
+                self._send_damp()
+            except Exception:  # noqa: BLE001 - a dead bus: nothing more can reach the motors
+                pass
             print("[b601_rs] WARNING: interrupted while damping on exit; motors left damping (kp 0) — support the "
                   "arm and cut the 48 V once it rests", file=sys.stderr, flush=True)
             self.bus.close(disable=False)
@@ -287,5 +291,16 @@ class ArmController:
                          for m, gi in zip(self.hw.motors, g)])
 
     def _send_damp(self):
+        """The damp frame to every motor. An interrupt (KeyboardInterrupt, SystemExit) in the middle does not leave
+        the remaining motors on their hold or track frame: the interrupted frame is sent again, the rest follow,
+        then the interrupt is raised."""
+        pending = None
         for m in self.hw.motors:
-            self.bus.send_mit(m.joint, 0.0, 0.0, 0.0, m.kd * self.hw.damp_kd_scale, 0.0)
+            frame = (m.joint, 0.0, 0.0, 0.0, m.kd * self.hw.damp_kd_scale, 0.0)
+            try:
+                self.bus.send_mit(*frame)
+            except (KeyboardInterrupt, SystemExit) as e:
+                pending = pending or e
+                self.bus.send_mit(*frame)
+        if pending is not None:
+            raise pending
