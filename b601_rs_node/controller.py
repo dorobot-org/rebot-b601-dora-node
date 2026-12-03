@@ -138,6 +138,9 @@ class ArmController:
         stale = [m.joint for m, n in zip(self.hw.motors, self._stale) if n >= self.hw.stale_feedback_ticks]
         if missing or stale:
             self.estop(f"no feedback from {', '.join(sorted(set(missing + stale)))}")
+        hot = [f"{m.joint} {t:.1f} C" for m, t in zip(self.hw.motors, self.temps) if t > self.hw.max_temperature_c]
+        if hot:
+            self.estop(f"over temperature (> {self.hw.max_temperature_c} C): {', '.join(hot)}")
         if not self.estopped:
             step = np.clip(self.target - self.cmd, -self.vmax * self.dt, self.vmax * self.dt)
             self.cmd = self.cmd + step

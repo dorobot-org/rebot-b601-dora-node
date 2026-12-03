@@ -13,6 +13,7 @@ damp_kd_scale: 1.0             # estop: kp = 0, kd = this * the motor's kd (damp
 max_tracking_error: 0.35       # rad between command and feedback ...
 tracking_breach_ticks: 25      # ... for this many ticks in a row -> estop
 stale_feedback_ticks: 5        # no new feedback from a motor for this many ticks -> estop
+max_temperature_c: 70.0       # a motor's MOS temperature above this -> estop (P3 hold: 29 -> 36 C in 90 s)
 limit_tolerance: 0.03          # rad: a command this close outside a joint limit is clipped to it, further is refused
                                # (joints 2/3 rest on their stops at about -0.022, below the URDF's lower limit 0)
 # Gravity feedforward (when the node runs with a gravity model, the default): each MIT command carries the

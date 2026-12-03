@@ -76,10 +76,12 @@ def main():  # pragma: no cover - needs the dora runtime
                 node.send_output("joint_positions", pa.array(q.astype(np.float32)))
                 node.send_output("joint_velocities", pa.array(qd.astype(np.float32)))
             status = arm.status()
-            if status != last_status:
+            # report on any change of enabled / estop / fault, and on 5 C steps of the temperature
+            key = {**status, "max_temp_c": None if status["max_temp_c"] is None else int(status["max_temp_c"] // 5)}
+            if key != last_status:
                 print(f"[b601_rs] {status}", flush=True)
                 node.send_output("arm_status", pa.array(list(json.dumps(status).encode()), type=pa.uint8()))
-                last_status = status
+                last_status = key
     finally:
         arm.close()
         print("[b601_rs] motors disabled", flush=True)

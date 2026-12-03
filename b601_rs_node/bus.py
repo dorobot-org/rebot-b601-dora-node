@@ -114,6 +114,7 @@ class FakeBus:
         self.cfg = {m.joint: m for m in hw.motors}
         self.pos = {m.joint: m.to_motor(q) for m, q in zip(hw.motors, start_joints)}
         self.stuck, self.silent, self.frozen = set(stuck), set(silent), set()
+        self.temps = {}  # joint -> MOS temperature (C); 30 when not set
         self.enabled = False
         self.enable_calls = self.disable_calls = 0
         self.commands = []  # (joint, pos, vel, kp, kd, tau)
@@ -149,7 +150,7 @@ class FakeBus:
     def state(self, joint):
         if joint in self.silent:
             return None
-        return self.pos[joint], 0.0, 30.0, joint not in self.frozen
+        return self.pos[joint], 0.0, self.temps.get(joint, 30.0), joint not in self.frozen
 
     def send_mit(self, joint, pos, vel, kp, kd, tau):
         self.commands.append((joint, pos, vel, kp, kd, tau))

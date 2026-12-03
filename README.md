@@ -73,7 +73,7 @@ in MIT mode, with the gains and motor IDs of Seeed's LeRobot plugin for this arm
   [`arms/b601_rs.dynamics.xml`](arms/b601_rs.dynamics.xml) (the vendor URDF's inertials, no meshes:
   `tools/build_dynamics.py`), clipped per motor to `max_gravity_torque` (10 Nm RS06, 3 Nm RS00). Without it the
   arm sagged in P3 (elbow 0.04-0.054 rad, matching the model's 6.8 Nm at kp 150). `B601_GRAVITY=0` turns it off.
-- **Estop** (the `estop` input, missing or stale feedback, or a tracking error over `max_tracking_error` for
+- **Estop** (the `estop` input, missing or stale feedback, a motor above `max_temperature_c` (70 C), or a tracking error over `max_tracking_error` for
   `tracking_breach_ticks` ticks): latched; the motors get damping only (kp 0, no gravity feedforward). **The arm then sinks slowly under
   gravity**: it is not a brake. `release` clears it and holds where the arm is.
 - **On exit** it disables the motors. It never zeroes, homes or moves the arm on its own.

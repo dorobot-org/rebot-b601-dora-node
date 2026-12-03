@@ -205,3 +205,13 @@ def test_no_gravity_model_no_feedforward():
     arm.start(enable=True)
     arm.tick()
     assert all(c[5] == 0.0 for c in bus.commands)
+
+
+def test_overtemperature_estops():
+    # P3 with gravity feedforward (2026-12-02): MOS temperature rose 29 -> 36 C in 90 s while holding
+    assert HW.max_temperature_c == pytest.approx(70.0)
+    bus, arm = make()
+    arm.start(enable=True)
+    bus.temps["joint3"] = 70.5
+    arm.tick()
+    assert arm.estopped and "joint3" in arm.fault and "70.5" in arm.fault
