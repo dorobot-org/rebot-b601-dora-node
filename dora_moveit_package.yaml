@@ -1,0 +1,9 @@
+# Robot package for dora-moveit (dora-moveit docs/INTEGRATION.md, package manifest 1.0).
+manifest_version: "1.0"
+package: rebot-b601-rs-dora-node
+requires:
+  arm_description: ">=1.0,<2"     # arms/b601_rs.arm.yaml uses the optional joint axis (in 1.0)
+  port_types: ">=1.0,<2"          # joint_positions/v1, joint_commands/v1
+verified: []
+provides:
+  arms: {b601_rs: arms/b601_rs.arm.yaml}
