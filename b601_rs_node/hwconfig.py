@@ -15,6 +15,7 @@ class MotorCfg:
     model: str
     kp: float
     kd: float
+    max_gravity_torque: float  # Nm: the gravity feedforward sent to this motor is clipped to +-this
     direction: float  # joint = direction * motor + offset
     offset: float
 
@@ -43,7 +44,7 @@ class HwConfig:
 
 _TOP = ("channel", "control_hz", "damp_kd_scale", "max_tracking_error", "tracking_breach_ticks",
         "stale_feedback_ticks", "limit_tolerance", "motors")
-_MOTOR = ("joint", "can_id", "feedback_id", "model", "kp", "kd", "direction", "offset")
+_MOTOR = ("joint", "can_id", "feedback_id", "model", "kp", "kd", "max_gravity_torque", "direction", "offset")
 
 
 def load_hw_config(path: Path) -> HwConfig:
@@ -57,7 +58,8 @@ def load_hw_config(path: Path) -> HwConfig:
         if m["direction"] not in (1.0, -1.0, 1, -1):
             raise ValueError(f"{path}: motors[{i}].direction must be 1 or -1")
         motors.append(MotorCfg(m["joint"], int(m["can_id"]), int(m["feedback_id"]), str(m["model"]),
-                               float(m["kp"]), float(m["kd"]), float(m["direction"]), float(m["offset"])))
+                               float(m["kp"]), float(m["kd"]), float(m["max_gravity_torque"]),
+                               float(m["direction"]), float(m["offset"])))
     return HwConfig(str(data["channel"]), float(data["control_hz"]), float(data["damp_kd_scale"]),
                     float(data["max_tracking_error"]), int(data["tracking_breach_ticks"]),
                     int(data["stale_feedback_ticks"]), float(data["limit_tolerance"]), tuple(motors))

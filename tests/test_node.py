@@ -35,3 +35,11 @@ def test_fake_arm_runs_from_home():
     arm.start(enable=enable)
     q, _ = arm.tick()
     assert q.tolist() == pytest.approx([0.0] * 6)
+
+
+def test_gravity_feedforward_on_by_default():
+    from b601_rs_node.gravity import GravityModel
+
+    arm, _ = build_controller({"B601_BUS": "fake"})
+    assert isinstance(arm.gravity, GravityModel)
+    assert build_controller({"B601_BUS": "fake", "B601_GRAVITY": "0"})[0].gravity is None

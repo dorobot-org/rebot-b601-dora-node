@@ -168,3 +168,40 @@ def test_command_beyond_tolerance_still_refused():
     arm.start(enable=True)
     assert not arm.set_target([0.0, -0.031, 0.0, 0.0, 0.0, 0.0])
     assert "joint2" in arm.fault
+
+
+def test_hold_adds_gravity_feedforward_clipped_per_motor():
+    hw = hw_variant(directions=[1, 1, -1, 1, 1, 1])
+    bus = FakeBus(hw, start_joints=(0.0, 0.2, 0.3, 0.0, 0.0, 0.0))
+    arm = ArmController(bus, hw, LOWER, UPPER, VMAX, gravity=lambda q: np.array([0.0, 20.0, 6.0, 2.0, -5.0, 0.0]))
+    arm.start(enable=True)
+    arm.tick()
+    tau = {c[0]: c[5] for c in bus.commands[-6:]}
+    # joint2 clipped to its RS06 limit 10; joint3 direction -1; joint5 clipped to its RS00 limit 3
+    assert tau == pytest.approx({"joint1": 0.0, "joint2": 10.0, "joint3": -6.0, "joint4": 2.0, "joint5": -3.0,
+                                 "joint6": 0.0})
+
+
+def test_gravity_uses_the_measured_position():
+    seen = []
+    bus, _ = make(start_joints=(0.0, 0.2, 0.3, 0.0, 0.0, 0.0))
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=lambda q: seen.append(np.array(q)) or np.zeros(6))
+    arm.start(enable=True)
+    arm.tick()
+    assert np.allclose(seen[-1], [0.0, 0.2, 0.3, 0.0, 0.0, 0.0])
+
+
+def test_estop_drops_feedforward():
+    bus, _ = make()
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=lambda q: np.full(6, 2.0))
+    arm.start(enable=True)
+    arm.estop("test")
+    arm.tick()
+    assert all(c[3] == 0.0 and c[5] == 0.0 for c in bus.commands[-6:])
+
+
+def test_no_gravity_model_no_feedforward():
+    bus, arm = make()
+    arm.start(enable=True)
+    arm.tick()
+    assert all(c[5] == 0.0 for c in bus.commands)

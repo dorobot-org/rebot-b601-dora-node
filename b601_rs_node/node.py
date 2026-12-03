@@ -9,6 +9,7 @@ Environment:
   B601_ENABLE      "1" to power the motors; anything else reads only (default: read only)
   B601_BUS         "motorbridge" (default) or "fake" (an ideal arm, no hardware)
   B601_HW_CONFIG   hardware config (default: config/b601_rs.hw.yaml in this repository)
+  B601_GRAVITY     "0" to send no gravity feedforward (default: feedforward from arms/b601_rs.dynamics.xml)
   ROBOT_DESCRIPTION arm description (default: arms/b601_rs.arm.yaml in this repository)
 """
 
@@ -37,8 +38,13 @@ def build_controller(env=os.environ):
         bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"])
     else:
         bus = MotorBridgeBus(hw)
+    gravity = None
+    if env.get("B601_GRAVITY", "1") != "0":
+        from b601_rs_node.gravity import GravityModel
+
+        gravity = GravityModel(REPO / "arms" / "b601_rs.dynamics.xml")
     arm = ArmController(bus, hw, [j.lower for j in joints], [j.upper for j in joints],
-                        [j.velocity for j in joints])
+                        [j.velocity for j in joints], gravity=gravity)
     return arm, env.get("B601_ENABLE") == "1"
 
 

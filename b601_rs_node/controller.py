@@ -19,8 +19,10 @@ import numpy as np
 START_TOLERANCE = 0.05  # rad
 
 class ArmController:
-    def __init__(self, bus, hw, lower, upper, max_velocity):
+    def __init__(self, bus, hw, lower, upper, max_velocity, gravity=None):
+        """gravity: q (joint space) -> gravity torque (joint space), sent as feedforward while holding; None: none."""
         self.bus, self.hw = bus, hw
+        self.gravity = gravity
         self.lower = np.asarray(lower, dtype=float)
         self.upper = np.asarray(upper, dtype=float)
         self.vmax = np.asarray(max_velocity, dtype=float)
@@ -142,8 +144,17 @@ class ArmController:
         return self.q.copy(), self.qd.copy()
 
     def _send_hold(self):
-        for m, c in zip(self.hw.motors, self.cmd):
-            self.bus.send_mit(m.joint, m.to_motor(c), 0.0, m.kp, m.kd, 0.0)
+        tau = self._gravity_ff()
+        for m, c, t in zip(self.hw.motors, self.cmd, tau):
+            self.bus.send_mit(m.joint, m.to_motor(c), 0.0, m.kp, m.kd, t)
+
+    def _gravity_ff(self):
+        """Gravity torque at the measured position, per motor (motor direction applied), clipped per motor."""
+        if self.gravity is None:
+            return np.zeros(len(self.hw.motors))
+        g = np.asarray(self.gravity(self.q.copy()), dtype=float)
+        return np.array([m.direction * float(np.clip(gi, -m.max_gravity_torque, m.max_gravity_torque))
+                         for m, gi in zip(self.hw.motors, g)])
 
     def _send_damp(self):
         for m in self.hw.motors:

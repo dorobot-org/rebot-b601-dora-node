@@ -15,10 +15,13 @@ tracking_breach_ticks: 25      # ... for this many ticks in a row -> estop
 stale_feedback_ticks: 5        # no new feedback from a motor for this many ticks -> estop
 limit_tolerance: 0.03          # rad: a command this close outside a joint limit is clipped to it, further is refused
                                # (joints 2/3 rest on their stops at about -0.022, below the URDF's lower limit 0)
+# Gravity feedforward (when the node runs with a gravity model, the default): each MIT command carries the
+# gravity torque at the measured position (arms/b601_rs.dynamics.xml), clipped per motor to max_gravity_torque.
+# Without it the arm sagged under gravity in P3 (elbow 0.04-0.054 rad at kp 150, matching the model's 6.8 Nm).
 motors:
-  - {joint: joint1, can_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 50.0,  kd: 3.0,  direction: 1.0,  offset: 0.0}
-  - {joint: joint2, can_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0, direction: 1.0,  offset: 0.0}
-  - {joint: joint3, can_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0, direction: 1.0 , offset: 0.0}
-  - {joint: joint4, can_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 5.0,  direction: 1.0 , offset: 0.0}
-  - {joint: joint5, can_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  direction: 1.0 , offset: 0.0}
-  - {joint: joint6, can_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  direction: 1.0,  offset: 0.0}
+  - {joint: joint1, can_id: 0x01, feedback_id: 0xFD, model: rs-06, kp: 50.0,  kd: 3.0,  max_gravity_torque: 10.0, direction: 1.0,  offset: 0.0}
+  - {joint: joint2, can_id: 0x02, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0, max_gravity_torque: 10.0, direction: 1.0,  offset: 0.0}
+  - {joint: joint3, can_id: 0x03, feedback_id: 0xFD, model: rs-06, kp: 150.0, kd: 10.0, max_gravity_torque: 10.0, direction: 1.0 , offset: 0.0}
+  - {joint: joint4, can_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 5.0,  max_gravity_torque: 3.0 , direction: 1.0 , offset: 0.0}
+  - {joint: joint5, can_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  max_gravity_torque: 3.0 , direction: 1.0 , offset: 0.0}
+  - {joint: joint6, can_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  max_gravity_torque: 3.0 , direction: 1.0,  offset: 0.0}
