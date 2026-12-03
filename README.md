@@ -12,8 +12,10 @@ URDF, and dataflows that run dora-moveit's own nodes against each of them. dora-
 | Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py) |
 | Dataflows | [`dataflows/`](dataflows/): `b601_rs_sim.yml` (MuJoCo), `b601_rs_fake.yml` (the node on an ideal fake arm), `b601_rs_real.yml` (the real arm) |
 
-**Status: bring-up.** Simulation and fake-arm runs pass. The real arm has not been driven by this node yet: the
-joint directions and offsets in the hardware config are unverified until step P1 below.
+**Status: bring-up.** Simulation and fake-arm runs pass. Step P1 passed (motors off): every motor answers, and
+the motor -> joint mapping is the vendor's (motor position == URDF joint angle; directions +1, offsets 0),
+checked by posing the arm by hand and comparing it with the model rendered at the angles read. The node has not
+powered the motors yet (P2 onwards).
 
 ## Setup
 
@@ -23,7 +25,7 @@ meshes come from there; they are not copied into this repository).
 
 ```bash
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install -e <dora-moveit>/dora_moveit -e <dora-moveit>/dora-mujoco -e . dora-rs-cli==1.1.0 pytest mujoco
+pip install -e <dora-moveit>/dora_moveit -e <dora-moveit>/dora-mujoco -e . dora-rs-cli==1.1.0 pytest mujoco pillow
 export REBOT_VENDOR=<reBotArm_control_py checkout>      # tests that need the URDF are skipped without it
 python tools/build_sim.py $REBOT_VENDOR/urdf/00-arm-rs_asm-v3/urdf/00-arm-rs_asm-v3.urdf   # -> build/b601_rs.xml
 pytest
@@ -56,7 +58,9 @@ in MIT mode, with the gains and motor IDs of Seeed's LeRobot plugin for this arm
   publishes joint positions and ignores commands.
 - **Reading with the motors off.** RobStride has no "send me your status" command; a motor answers a disable
   frame with its status. So with the motors off the node reads by sending disable (an off motor stays off).
-  With the motors on, every MIT command is answered.
+  With the motors on, every MIT command is answered. Whether a motor answered this tick is counted from a raw
+  CAN socket of the node's own (status frames per motor ID): motorbridge keeps only the last frame, and a
+  motor holding still repeats its frame exactly (50-90 % of answers in P1), so "the value changed" is no test.
 - **Starts where the arm is.** It reads every joint before enabling (any joint missing: it does not enable),
   then holds that position. The first command after start must be within 0.05 rad of where the arm is,
   otherwise it is refused and the arm keeps holding.
@@ -83,13 +87,11 @@ sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up
 
 | Step | Powers motors | Command | Pass when |
 |---|---|---|---|
-| P1 read | no | `python tools/read_state.py --seconds 60` | All six answer; moving each joint by hand in its positive direction changes only its own row, upward; the angles at rest are near 0. Otherwise fix `direction` / `offset` in the hardware config. |
+| P1 read | no | `python tools/read_state.py --seconds 60`, then `python tools/pose_check.py` | All six answer; the angles at rest are near 0. Then pose the arm by hand (every joint away from zero; hold it, joints 2 and 3 fall back unpowered) and run `pose_check.py`: the model rendered at the angles read (`build/p1/pose_check.png`) must look like the arm. A joint bent the other way: flip its `direction`. |
 | P2 hold | yes | `python tools/hold.py --hold 5 --damp 2` | No motion when enabling; hold error under 0.02 rad; no estop while holding; the damped sink is slow. |
 | P3 small moves | yes | `dataflows/b601_rs_real.yml` with `APP_SCALE: "0.1"` | `5/5 reached`, no estop. |
 | P4 full moves | yes | the same with `APP_SCALE: "1.0"` | `5/5 reached`, no estop. |
 
-P1 also prints how often a motor's answer repeats the previous one exactly: the node's "fresh feedback" test
-for enabled motors treats an exact repeat as no new feedback.
 
 ## Known limits
 
@@ -102,6 +104,8 @@ for enabled motors treats an exact repeat as no new feedback.
 - The MuJoCo model has no self-collision (the convex hulls of neighbouring links overlap); the arm collides with
   the floor only.
 - The gripper (motor ID 7) is not driven.
+- The velocity a RobStride motor reports does not match the derivative of its position in scale or sign (noted
+  in the vendor's code). `joint_velocities` passes it through as is; nothing in the node's safety logic uses it.
 
 ## Why not Seeed's LeRobot plugin
 

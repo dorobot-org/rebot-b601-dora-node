@@ -1,10 +1,13 @@
 """tools/read_state.py (bring-up step P1) against the stand-in motorbridge: reads, never moves."""
 
-from test_motorbridge_bus import HW, MOVES, stub  # noqa: F401  (stub is a fixture)
+from conftest import hw_variant
+from test_motorbridge_bus import MOVES, stub  # noqa: F401  (stub is a fixture)
 
 import pytest
 
 from tools.read_state import run
+
+HW = hw_variant(directions=[1, 1, -1, -1, -1, 1])  # mixed signs, so the mapping shows in the output
 
 
 def test_reads_only_by_disable_and_reports_ranges(stub):  # noqa: F811

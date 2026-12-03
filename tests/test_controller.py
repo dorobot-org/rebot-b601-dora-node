@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from conftest import hw_variant
 
 from b601_rs_node.bus import FakeBus
 from b601_rs_node.controller import ArmController
@@ -39,12 +40,14 @@ def test_enable_holds_measured_position():
 
 
 def test_mapping_direction_and_offset_round_trip():
-    bus, arm = make(start_joints=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6))
+    hw = hw_variant(directions=[1, 1, -1, 1, 1, 1], offsets=[0, 0, 0, 0, 0.2, 0])
+    bus = FakeBus(hw, start_joints=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6))
+    arm = ArmController(bus, hw, LOWER, UPPER, VMAX)
     arm.start(enable=False)
     q, _ = arm.tick()
     assert np.allclose(q, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
-    # joint3 has direction -1: its motor sits at -0.3
-    assert bus.motor_pos("joint3") == pytest.approx(-0.3)
+    assert bus.motor_pos("joint3") == pytest.approx(-0.3)  # direction -1
+    assert bus.motor_pos("joint5") == pytest.approx(0.3)  # offset 0.2
 
 
 def test_step_limited_toward_target():

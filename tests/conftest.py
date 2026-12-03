@@ -12,3 +12,17 @@ VENDOR = Path(os.environ.get("REBOT_VENDOR", REPO.parent / "reBotArm_control_py"
 URDF = VENDOR / "urdf" / "00-arm-rs_asm-v3" / "urdf" / "00-arm-rs_asm-v3.urdf"
 
 needs_vendor = pytest.mark.skipif(not URDF.is_file(), reason=f"no vendor URDF at {URDF} (set REBOT_VENDOR)")
+
+
+def hw_variant(directions=None, offsets=None):
+    """The repository's hardware config with other directions / offsets (to test the motor -> joint mapping)."""
+    from dataclasses import replace
+
+    from b601_rs_node.hwconfig import load_hw_config
+
+    hw = load_hw_config(REPO / "config" / "b601_rs.hw.yaml")
+    motors = tuple(
+        replace(m, direction=(directions or [m.direction] * 6)[i], offset=(offsets or [m.offset] * 6)[i])
+        for i, m in enumerate(hw.motors)
+    )
+    return replace(hw, motors=motors)

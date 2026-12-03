@@ -122,7 +122,7 @@ def test_read_only_old_state_is_not_fresh(stub):
 
 def test_enabled_sends_nothing_extra_to_read(stub):
     log, _ = stub
-    bus = MotorBridgeBus(HW)
+    bus = MotorBridgeBus(HW, counter=FakeCounter())
     bus.open()
     bus.request_all()
     bus.set_mode_mit()
@@ -134,8 +134,44 @@ def test_enabled_sends_nothing_extra_to_read(stub):
 
 def test_close_disables(stub):
     log, _ = stub
-    bus = MotorBridgeBus(HW)
+    bus = MotorBridgeBus(HW, counter=FakeCounter())
     bus.open()
     bus.enable_all()
     bus.close()
     assert ("disable_all",) in log and log[-1] == ("close",)
+
+
+class FakeCounter:
+    def __init__(self):
+        self.pending, self.opened, self.closed = {}, False, False
+
+    def open(self):
+        self.opened = True
+
+    def drain(self):
+        out, self.pending = self.pending, {}
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+def test_enabled_fresh_means_a_status_frame_this_tick(stub):
+    counter = FakeCounter()
+    bus = MotorBridgeBus(HW, counter=counter)
+    bus.open()
+    bus.request_all()  # read once with the motors off: every motor now has a stored state
+    bus.set_mode_mit()
+    assert not counter.opened  # reading with the motors off does not need it
+    bus.enable_all()
+    assert counter.opened
+    counter.pending = {1: (1, 0), 4: (3, 0)}
+    bus.request_all()
+    bus.poll()
+    fresh = {m.joint: bus.state(m.joint)[3] for m in HW.motors}
+    assert fresh == {"joint1": True, "joint2": False, "joint3": False, "joint4": True, "joint5": False,
+                     "joint6": False}
+    bus.poll()  # nothing new arrived: nothing is fresh, although the stored states are unchanged
+    assert not any(bus.state(m.joint)[3] for m in HW.motors)
+    bus.close()
+    assert counter.closed

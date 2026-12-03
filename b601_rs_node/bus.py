@@ -16,14 +16,21 @@ class MotorBridgeBus:
     it). A motor answers every disable and every MIT frame with a status frame. So while the motors are off,
     request_all sends disable to each (it waits for the answer: an answer is fresh state, a timeout is not);
     once they are enabled, the MIT commands of each tick are answered and request_all sends nothing.
+
+    Fresh feedback with the motors on: motorbridge keeps only the last decoded frame (no timestamp), and a
+    motor holding still repeats frames exactly (bring-up P1: 50-90 % of answers), so "the state changed" is no
+    test. A raw socket of our own (canwatch.StatusFrameCounter) counts each motor's status frames instead:
+    fresh = at least one since the last poll. It is opened before the motors are enabled.
     """
 
-    def __init__(self, hw):
+    def __init__(self, hw, counter=None):
         self.hw = hw
+        self._counter = counter
+        self._frames: Dict[int, tuple] = {}
         self.ctrl = None
         self.enabled = False
         self.motors: Dict[str, object] = {}
-        self._prev: Dict[str, object] = {}
+        self._ids = {m.joint: m.can_id for m in hw.motors}
         self._answered: Dict[str, bool] = {}
 
     def open(self) -> None:
@@ -40,6 +47,15 @@ class MotorBridgeBus:
             motor.ensure_mode(self._mb.Mode.MIT, 1000)
 
     def enable_all(self) -> None:
+        if self._counter is None:
+            from b601_rs_node.canwatch import StatusFrameCounter
+
+            hosts = {m.feedback_id for m in self.hw.motors}
+            if len(hosts) != 1:
+                raise ValueError(f"motors answer to several host IDs {sorted(hosts)}: one expected")
+            self._counter = StatusFrameCounter(self.hw.channel, hosts.pop())
+        self._counter.open()  # before enabling: no counter, no power
+        self._counter.drain()
         self.ctrl.enable_all()
         self.enabled = True
 
@@ -60,19 +76,17 @@ class MotorBridgeBus:
 
     def poll(self) -> None:
         self.ctrl.poll_feedback_once()
+        if self.enabled:
+            self._frames = self._counter.drain()
 
     def state(self, joint: str) -> Optional[State]:
         st = self.motors[joint].get_state()
         if st is None:
             return None
         if self.enabled:
-            # motorbridge keeps the last frame and gives it no timestamp: a state equal in every field to the
-            # previous one is taken as "no new feedback". UNVERIFIED until bring-up step P2 measures how often
-            # a live, holding motor repeats a frame exactly.
-            fresh = self._prev.get(joint) != st
+            fresh = self._frames.get(self._ids[joint], (0, 0))[0] > 0
         else:
             fresh = self._answered.get(joint, False)
-        self._prev[joint] = st
         return st.pos, st.vel, st.t_mos, fresh
 
     def send_mit(self, joint: str, pos: float, vel: float, kp: float, kd: float, tau: float) -> None:
@@ -83,6 +97,8 @@ class MotorBridgeBus:
             self.ctrl.disable_all()
             self.ctrl.close()
             self.ctrl = None
+        if self._counter is not None:
+            self._counter.close()
         self.enabled = False
 
 
