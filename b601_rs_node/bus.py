@@ -93,17 +93,21 @@ class MotorBridgeBus:
     def send_mit(self, joint: str, pos: float, vel: float, kp: float, kd: float, tau: float) -> None:
         self.motors[joint].send_mit(pos, vel, kp, kd, tau)
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """Disable every motor and close. Returns False when the disable could not be sent (it is reported)."""
+        sent = True
         if self.ctrl is not None:
             try:
                 self.ctrl.disable_all()
             except self._mb.CallError as e:  # e.g. the interface went down: nothing more can reach the motors
                 print(f"[b601_rs] WARNING: disable on close failed: {e}", file=sys.stderr, flush=True)
+                sent = False
             self.ctrl.close()
             self.ctrl = None
         if self._counter is not None:
             self._counter.close()
         self.enabled = False
+        return sent
 
 
 class FakeBus:
@@ -158,6 +162,7 @@ class FakeBus:
 
     def close(self):
         self.disable_all()
+        return True
 
     # test helpers
     def freeze(self, joint):

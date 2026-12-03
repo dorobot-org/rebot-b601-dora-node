@@ -45,7 +45,7 @@ def _wait_for_lift(arm, min_lift, wait_s, out, sleep):
 
 
 def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_lift=None):
-    """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, damped, fault}.
+    """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, fault}.
 
     min_lift: refuse to enable unless joint2 (shoulder) reads at least this (rad): for the lifted-pose test.
     wait_lift: with min_lift, wait up to this many seconds (motors off) for the arm to be lifted and steady.
@@ -83,10 +83,12 @@ def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_li
             arm.read(arm.clock())
         sink = arm.q - before
         out(f"damped {damp_s} s: moved {np.round(sink, 4).tolist()} rad")
-        return {"start": start, "hold_max_error": worst, "sink": sink, "damped": True, "fault": fault}
+        return {"start": start, "hold_max_error": worst, "sink": sink, "fault": fault}
     finally:
-        arm.close()  # damps until still (at most 8 s), then disables
-        out("motors disabled")
+        if arm.close():  # damps until still (at most 8 s), then disables
+            out("motors disabled")
+        else:
+            out("WARNING: the disable did not reach the motors: they may still be enabled (cut the 48 V)")
 
 
 def main(argv=None):

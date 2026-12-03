@@ -9,13 +9,19 @@
 # 1 1 -1 -1 -1 1, belong to its own joint convention, not the URDF's.)
 channel: can0
 control_hz: 50                 # one MIT command per motor per tick
-damp_kd_scale: 1.0             # estop: kp = 0, kd = this * the motor's kd (damped, sinks slowly under gravity)
+# The three hardware faults below latch (contract estop with the fault as reason, fault: link_lost,
+# tracking_error:<joint>, over_temperature:<joint>) and DAMP the motors until release: the arm sinks slowly. A
+# contract estop (the estop input) instead holds in place with kp and gravity feedforward.
+damp_kd_scale: 1.0             # damping (hardware fault, exit): kp = 0, kd = this * the motor's kd; sinks slowly
 max_tracking_error: 0.35       # rad between command and feedback ...
-tracking_breach_ticks: 25      # ... for this many ticks in a row -> estop
-stale_feedback_ticks: 5        # no new feedback from a motor for this many ticks -> estop
-max_temperature_c: 70.0       # a motor's MOS temperature above this -> estop (P3 hold: 29 -> 36 C in 90 s)
-limit_tolerance: 0.03          # rad: a command this close outside a joint limit is clipped to it, further is refused
-                               # (joints 2/3 rest on their stops at about -0.022, below the URDF's lower limit 0)
+tracking_breach_ticks: 25      # ... for this many ticks in a row -> latched fault tracking_error:<joint>, damped
+stale_feedback_ticks: 5        # no new feedback from a motor for this many ticks -> latched fault link_lost, damped
+max_temperature_c: 70.0       # a motor's MOS temperature above this -> latched over_temperature:<joint>, damped
+                               # (P3 hold: 29 -> 36 C in 90 s)
+limit_tolerance: 0.03          # rad: a tracking target this close outside a joint limit is clipped to it, further out
+                               # raises; the contract core refuses any setpoint outside the limits before that. Holds
+                               # are not clipped: joints 2/3 rest on their stops at about -0.022, below the lower
+                               # limit 0, and the arm holds there
 # Gravity feedforward (when the node runs with a gravity model, the default): each MIT command carries the
 # gravity torque at the measured position (arms/b601_rs.dynamics.xml), clipped per motor to max_gravity_torque.
 # Without it the arm sagged under gravity in P3 (elbow 0.04-0.054 rad at kp 150, matching the model's 6.8 Nm).

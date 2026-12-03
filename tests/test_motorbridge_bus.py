@@ -137,7 +137,7 @@ def test_close_disables(stub):
     bus = MotorBridgeBus(HW, counter=FakeCounter())
     bus.open()
     bus.enable_all()
-    bus.close()
+    assert bus.close() is True  # the disable went out
     assert ("disable_all",) in log and log[-1] == ("close",)
 
 
@@ -187,6 +187,6 @@ def test_close_survives_a_dead_interface(stub, capsys):
         raise Timeout("socketcan write failed: Network is down")
 
     bus.ctrl.disable_all = down
-    bus.close()
+    assert bus.close() is False  # the disable did not go out
     assert log[-1] == ("close",)
     assert "Network is down" in capsys.readouterr().err

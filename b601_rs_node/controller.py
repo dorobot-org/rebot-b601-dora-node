@@ -17,7 +17,7 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   kp 0 and damping only, no feedforward (the arm sinks slowly under gravity); ``none``: nothing. Without
   ``enable`` nothing is ever sent.
 - ``close()``: if enabled, ``exit_damp`` (damp until still or at most 8 s), then disable. A dead bus (CAN
-  interface down) is reported, not raised.
+  interface down) is reported, not raised; ``close()`` returns False when the disable could not be sent.
 """
 
 import sys
@@ -132,16 +132,20 @@ class ArmController:
         self._stale[:] = 0
         self.cmd = self.q.copy()
 
-    def close(self) -> None:
-        """If enabled: damp until still (``exit_damp``), then disable. Never raises for a dead bus."""
+    def close(self) -> bool:
+        """If enabled: damp until still (``exit_damp``), then disable. Never raises for a dead bus. Returns whether
+        the disable went out (False: the bus reported it could not send it)."""
         try:
             if self.enabled:
                 self.exit_damp()
         except Exception as e:  # noqa: BLE001 - e.g. the CAN interface went down: disable as far as possible
             print(f"[b601_rs] WARNING: damping on exit failed: {e}", file=sys.stderr, flush=True)
         finally:
-            self.bus.close()
-            self.enabled = False
+            try:
+                sent = self.bus.close()
+            finally:
+                self.enabled = False
+        return sent is not False
 
     def exit_damp(self, max_s: float = 8.0, still_eps: float = 0.005, still_s: float = 0.5) -> None:
         """Damp (kp 0) until every joint moved less than ``still_eps`` within ``still_s``, at most ``max_s``.

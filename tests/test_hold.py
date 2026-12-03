@@ -29,7 +29,8 @@ def test_holds_then_damps_then_disables():
     assert bus.enabled is False
     assert report["hold_max_error"] == pytest.approx(0.0)
     assert np.allclose(report["start"], [0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
-    assert report["damped"] is True and report["fault"] is None
+    assert set(report) == {"start", "hold_max_error", "sink", "fault"}  # no always-True "damped"
+    assert report["fault"] is None
 
 
 def test_fault_while_holding_stops_the_hold():
@@ -68,7 +69,7 @@ def test_min_lift_met_enables():
     bus = FakeBus(HW, start_joints=[0.0, 0.5, 0.8, 0.0, 0.0, 0.0])
     arm = ArmController(bus, HW, *LIM)
     report = run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None, min_lift=0.3)
-    assert report["damped"] is True and bus.enable_calls == 1
+    assert report["fault"] is None and bus.enable_calls == 1
 
 
 def test_waits_for_a_steady_lift_before_enabling():
@@ -94,3 +95,15 @@ def test_wait_lift_times_out_without_enabling():
     with pytest.raises(RuntimeError, match="not lifted"):
         run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None, min_lift=0.3, wait_lift=2.0)
     assert bus.enable_calls == 0
+
+
+def test_says_when_the_disable_did_not_reach_the_motors():
+    class NoDisableBus(FakeBus):
+        def close(self):
+            super().close()
+            return False  # MotorBridgeBus: disable_all failed (e.g. CAN interface down)
+
+    bus = NoDisableBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    lines = []
+    run(ArmController(bus, HW, *LIM), hold_s=0.1, damp_s=0.1, out=lines.append, sleep=lambda s: None)
+    assert "motors disabled" not in lines and any("did not reach the motors" in line for line in lines)

@@ -38,6 +38,27 @@ def test_fake_arm_runs_from_home():
     assert arm.q.tolist() == pytest.approx([0.0] * 6)
 
 
+def test_fake_start_pose_from_the_environment():
+    # L1 from the real arm's rest reading: joints 2 and 3 on their hard stops, below the lower limit 0
+    arm, enable = build_controller({"B601_BUS": "fake", "B601_ENABLE": "1",
+                                    "B601_FAKE_START": "0, -0.022, -0.022, 0, 0, 0"})
+    arm.start(enable=enable)
+    assert arm.read(0.0) is None
+    assert arm.q.tolist() == pytest.approx([0.0, -0.022, -0.022, 0.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize("value", ["0,0,0", "0,0,0,0,0,0,0", "0,x,0,0,0,0", "0,nan,0,0,0,0", "0,inf,0,0,0,0"])
+def test_fake_start_pose_must_be_six_finite_numbers(value):
+    with pytest.raises(ValueError, match="B601_FAKE_START"):
+        build_controller({"B601_BUS": "fake", "B601_FAKE_START": value})
+
+
+def test_fake_start_pose_is_ignored_on_the_real_bus(capsys):
+    arm, enable = build_controller({"B601_FAKE_START": "0,-0.022,-0.022,0,0,0"})
+    assert isinstance(arm.bus, MotorBridgeBus) and enable is False
+    assert "B601_FAKE_START" in capsys.readouterr().err  # said so, not silently
+
+
 def test_gravity_feedforward_on_by_default():
     from b601_rs_node.gravity import GravityModel
 
@@ -46,8 +67,9 @@ def test_gravity_feedforward_on_by_default():
     assert build_controller({"B601_BUS": "fake", "B601_GRAVITY": "0"})[0].gravity is None
 
 
-def _fake_arm(monkeypatch):
-    """build_controller on the fake bus with motors on, on a fake clock (close() damps until still)."""
+def _fake_arm(monkeypatch, enable=True):
+    """build_controller on the fake bus (motors on unless ``enable`` False), on a fake clock (close() damps until
+    still)."""
     from conftest import FakeClock
 
     import b601_rs_node.node as node_mod
@@ -55,11 +77,11 @@ def _fake_arm(monkeypatch):
     real = node_mod.build_controller
 
     def build(env=None, desc=None):
-        arm, enable = real({"B601_BUS": "fake", "B601_ENABLE": "1"}, desc)
+        arm, on = real({"B601_BUS": "fake", "B601_ENABLE": "1" if enable else ""}, desc)
         clock = FakeClock()
         arm.clock, arm.sleep = clock, clock.sleep
         built.append(arm)
-        return arm, enable
+        return arm, on
 
     built = []
     monkeypatch.setattr(node_mod, "build_controller", build)
@@ -150,11 +172,11 @@ class StubNode:
         self.sent.append((self.clock(), port, value))
 
 
-def run_node(monkeypatch, events, env=None):
+def run_node(monkeypatch, events, env=None, enable=True):
     """main() on the fake arm with a stub Node; returns (node, the arm)."""
     import b601_rs_node.node as node_mod
 
-    built = _fake_arm(monkeypatch)
+    built = _fake_arm(monkeypatch, enable)
     clock = FakeClock(100.0)
     node = StubNode(events + [{"type": "STOP"}], clock)
     node_mod.main(node_factory=lambda: node, env={"B601_BUS": "fake", "B601_ENABLE": "1", **(env or {})},
@@ -260,11 +282,74 @@ def test_description_loaded_once(monkeypatch):
     assert len(calls) == 1
 
 
-def test_controller_and_core_limits_come_from_the_description(tmp_path):
+def test_controller_and_core_limits_come_from_the_description(monkeypatch, tmp_path):
+    # main() loads ROBOT_DESCRIPTION once; the hardware layer and the contract core both take its limits
+    import yaml
+
+    import b601_rs_node.node as node_mod
     from dora_moveit.description.arm import load_arm_description
 
-    desc = load_arm_description(REPO / "arms" / "b601_rs.arm.yaml")
-    arm, _ = build_controller({"B601_BUS": "fake"}, desc)
+    data = yaml.safe_load((REPO / "arms" / "b601_rs.arm.yaml").read_text())
+    for i, j in enumerate(data["chains"]["main"]["joints"]):  # limits that are not the committed ones
+        j["lower"], j["upper"], j["velocity"] = -1.0 - 0.1 * i, 1.0 + 0.1 * i, 0.5 + 0.1 * i
+        j["acceleration"] = 2.0 + i
+    path = tmp_path / "other.arm.yaml"
+    path.write_text(yaml.safe_dump(data))
+    desc = load_arm_description(path)
     joints = desc.chains[0].joints
+
+    cores = []
+    real_make_core = node_mod.make_core
+    monkeypatch.setattr(node_mod, "make_core", lambda d: cores.append(real_make_core(d)) or cores[-1])
+    node, arm = run_node(monkeypatch, [tick()], env={"ROBOT_DESCRIPTION": str(path)})
+
     assert arm.lower.tolist() == [j.lower for j in joints] and arm.upper.tolist() == [j.upper for j in joints]
     assert arm.vmax.tolist() == [j.velocity for j in joints]
+    assert arm.amax.tolist() == [j.acceleration for j in joints]
+    (core,) = cores
+    assert core.lower[CHAIN].tolist() == [j.lower for j in joints]
+    assert core.upper[CHAIN].tolist() == [j.upper for j in joints]
+
+
+# ---------------------------------------------------------------- exit
+
+def test_exit_says_the_motors_were_disabled(monkeypatch, capsys):
+    run_node(monkeypatch, [tick()])
+    out = capsys.readouterr().out
+    assert "[b601_rs] motors disabled" in out
+
+
+def test_exit_read_only_says_so(monkeypatch, capsys):
+    node, arm = run_node(monkeypatch, [tick()], enable=False)
+    out = capsys.readouterr().out
+    assert arm.bus.enable_calls == 0
+    assert "motors disabled" not in out and "read only: the motors were never enabled" in out
+
+
+def test_exit_when_the_disable_did_not_reach_the_motors(monkeypatch, capsys):
+    from b601_rs_node.bus import FakeBus
+
+    monkeypatch.setattr(FakeBus, "close", lambda self: False)  # e.g. CAN down: disable_all failed
+    run_node(monkeypatch, [tick()])
+    captured = capsys.readouterr()
+    assert "motors disabled" not in captured.out
+    assert "disable did not reach the motors" in captured.err
+
+
+def test_truth_log_closed_even_if_closing_the_arm_raises(monkeypatch, capsys):
+    import b601_rs_node.node as node_mod
+    from b601_rs_node.controller import ArmController
+
+    closed = []
+    monkeypatch.setattr(node_mod.ContractPorts, "close", lambda self: closed.append(True))
+
+    def broken_close(self):
+        raise RuntimeError("bus driver crashed")
+
+    monkeypatch.setattr(ArmController, "close", broken_close)
+    with pytest.raises(RuntimeError, match="bus driver crashed"):
+        run_node(monkeypatch, [tick()])
+    captured = capsys.readouterr()
+    assert closed == [True]
+    assert "motors disabled" not in captured.out
+    assert "may still be enabled" in captured.err

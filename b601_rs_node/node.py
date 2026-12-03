@@ -19,6 +19,8 @@ On dora's STOP the node damps the arm until still (at most 8 s), then disables t
 Environment:
   B601_ENABLE       "1" to power the motors; anything else reads only (default: read only)
   B601_BUS          "motorbridge" (default) or "fake" (an ideal arm, no hardware)
+  B601_FAKE_START   fake arm only: its start pose, 6 comma-separated joint angles in rad (default: the
+                    description's home); e.g. "0,-0.022,-0.022,0,0,0", the real arm's rest reading on its hard stops
   B601_HW_CONFIG    hardware config (default: config/b601_rs.hw.yaml in this repository)
   B601_GRAVITY      "0" to send no gravity feedforward (default: feedforward from arms/b601_rs.dynamics.xml)
   ROBOT_DESCRIPTION arm description (default: arms/b601_rs.arm.yaml in this repository)
@@ -28,9 +30,10 @@ Environment:
 import dataclasses
 import math
 import os
+import sys
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
@@ -47,6 +50,20 @@ def load_description(env=os.environ):
     return arm.load_arm_description(Path(env.get("ROBOT_DESCRIPTION", REPO / "arms" / "b601_rs.arm.yaml")))
 
 
+def fake_start(value: Optional[str], n: int) -> Optional[Tuple[float, ...]]:
+    """``B601_FAKE_START``: the fake arm's start pose, ``n`` comma-separated finite joint angles (rad); unset or
+    empty: None (the description's ``home``)."""
+    if not value or not value.strip():
+        return None
+    try:
+        q = tuple(float(x) for x in value.split(","))
+    except ValueError:
+        raise ValueError(f"B601_FAKE_START={value!r}: expected {n} comma-separated numbers (rad)") from None
+    if len(q) != n or not all(math.isfinite(x) for x in q):
+        raise ValueError(f"B601_FAKE_START={value!r}: expected {n} comma-separated finite numbers (rad)")
+    return q
+
+
 def build_controller(env=os.environ, desc=None):
     """The hardware layer for ``env`` (bus, power, gravity), with the joint limits of ``desc`` (default: loaded
     from ``ROBOT_DESCRIPTION``). Returns ``(arm, enable)``."""
@@ -56,8 +73,12 @@ def build_controller(env=os.environ, desc=None):
     if tuple(j.name for j in joints) != hw.joints:
         raise RuntimeError(f"description joints {[j.name for j in joints]} != hardware joints {list(hw.joints)}")
     if env.get("B601_BUS", "motorbridge") == "fake":
-        bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"])
+        start = fake_start(env.get("B601_FAKE_START"), len(joints))
+        bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"] if start is None else start)
     else:
+        if env.get("B601_FAKE_START"):
+            print("[b601_rs] WARNING: B601_FAKE_START ignored: it sets the fake arm's start pose only "
+                  "(B601_BUS=fake)", file=sys.stderr, flush=True)
         bus = MotorBridgeBus(hw)
     gravity = None
     if env.get("B601_GRAVITY", "1") != "0":
@@ -184,10 +205,24 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
             if not ports.handle(event):
                 break
     finally:
-        arm.close()  # if the motors were enabled: damp until still (at most 8 s), then disable; else only disable
-        if ports is not None:
-            ports.close()
-        print("[b601_rs] motors disabled", flush=True)
+        was_enabled = arm.enabled
+        try:
+            # if the motors were enabled: damp until still (at most 8 s), then disable; else only disable
+            disabled = arm.close()
+        except BaseException:
+            print("[b601_rs] ERROR: closing the arm failed: the motors may still be enabled (cut the 48 V)",
+                  file=sys.stderr, flush=True)
+            raise
+        finally:
+            if ports is not None:
+                ports.close()
+        if not was_enabled:
+            print("[b601_rs] read only: the motors were never enabled", flush=True)
+        elif disabled:
+            print("[b601_rs] motors disabled", flush=True)
+        else:
+            print("[b601_rs] WARNING: the disable did not reach the motors: they may still be enabled (cut the "
+                  "48 V)", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

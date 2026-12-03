@@ -364,7 +364,7 @@ def test_exit_judges_stillness_again_once_feedback_is_back():
 def test_close_read_only_only_disables():
     bus, arm, clock = make()
     arm.start(enable=False)
-    arm.close()
+    assert arm.close() is True
     assert bus.commands == [] and bus.disable_calls >= 1 and clock() == 0.0
 
 
@@ -378,6 +378,18 @@ def test_close_survives_a_dead_bus_while_damping(capsys):
     bus, arm, clock = make(bus=bus)
     bus.enable_all()  # enabled as start() would have (whose hold frame would already fail here)
     arm.enabled = True
-    arm.close()
+    assert arm.close() is True  # damping failed, the disable (FakeBus.close) still went out
     assert bus.enabled is False and arm.enabled is False
     assert "Network is down" in capsys.readouterr().err
+
+
+class NoDisableBus(FakeBus):
+    def close(self):
+        super().close()
+        return False  # MotorBridgeBus: disable_all failed (e.g. CAN interface down)
+
+
+def test_close_reports_a_disable_that_did_not_go_out():
+    bus, arm, clock = make(bus=NoDisableBus(HW, start_joints=START))
+    arm.start(enable=False)
+    assert arm.close() is False
