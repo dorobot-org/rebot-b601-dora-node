@@ -28,7 +28,7 @@ from typing import Callable, Optional
 import numpy as np
 
 FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
-MAX_DT_PERIODS = 2.0  # the time step of one drive is at most this many control periods
+MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods (a missed tick + jitter)
 KINDS = ("hold", "track", "estop", "damp", "none")
 
 

@@ -158,7 +158,21 @@ def test_track_dt_clamped_after_a_stall():
     before = np.array(bus.last_command_joints())
     arm.drive("track", np.array(START) + 1.0, 5.0)  # 5 s without a cycle: no jump
     jump = np.abs(np.array(bus.last_command_joints()) - before)
-    assert np.all(jump <= VMAX * 2 * DT + 1e-9)
+    assert np.all(jump <= VMAX * 2.5 * DT + 1e-9)
+
+
+def test_track_dt_not_clamped_for_a_late_cycle():
+    # a cycle 2.4 periods after the last (a missed tick plus jitter) keeps its time: at full speed the command
+    # advances vmax * 2.4 periods, it does not lose time
+    bus, arm, clock = make()
+    arm.start(enable=True)
+    target = np.array(START) + 1.0
+    for i in range(1, 31):  # 0.6 s: joints 1-3 (1 rad/s, 2 rad/s^2) cruise at full speed, far from braking
+        arm.drive("track", target, i * DT)
+    before = np.array(bus.last_command_joints())
+    arm.drive("track", target, 30 * DT + 2.4 * DT)
+    step = np.array(bus.last_command_joints()) - before
+    assert step[:3] == pytest.approx(VMAX[:3] * 2.4 * DT, abs=1e-9)
 
 
 def test_track_clips_within_limit_tolerance():

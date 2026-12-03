@@ -66,3 +66,48 @@ def test_gravity_feedforward_on_by_default():
     arm, _ = build_controller({"B601_BUS": "fake"})
     assert isinstance(arm.gravity, GravityModel)
     assert build_controller({"B601_BUS": "fake", "B601_GRAVITY": "0"})[0].gravity is None
+
+
+def _fake_arm(monkeypatch):
+    """build_controller on the fake bus with motors on, on a fake clock (close() damps until still)."""
+    from conftest import FakeClock
+
+    import b601_rs_node.node as node_mod
+
+    real = node_mod.build_controller
+
+    def build(env=None):
+        arm, enable = real({"B601_BUS": "fake", "B601_ENABLE": "1"})
+        clock = FakeClock()
+        arm.clock, arm.sleep = clock, clock.sleep
+        built.append(arm)
+        return arm, enable
+
+    built = []
+    monkeypatch.setattr(node_mod, "build_controller", build)
+    return built
+
+
+@pytest.mark.parametrize("fail_at", ["node", "loop"])
+def test_failure_before_the_loop_still_disables(monkeypatch, fail_at):
+    # a failure after the build (creating the dora node, or the event loop itself) must never leave the motors on
+    import b601_rs_node.node as node_mod
+
+    built = _fake_arm(monkeypatch)
+
+    class BrokenNode:
+        def __init__(self):
+            if fail_at == "node":
+                raise RuntimeError("no dora daemon")
+
+        def __iter__(self):
+            raise RuntimeError("event stream broken")
+
+    with pytest.raises(RuntimeError):
+        node_mod.main(node_factory=BrokenNode)
+    bus = built[0].bus
+    assert bus.enabled is False and built[0].enabled is False
+    if fail_at == "node":
+        assert bus.enable_calls == 0  # the node is made before the motors are switched on
+    else:
+        assert bus.enable_calls == 1 and bus.disable_calls >= 1

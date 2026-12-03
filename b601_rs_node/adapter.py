@@ -3,7 +3,7 @@
 ``SetpointAdapterCore`` (dora-moveit) decides; ``ArmController`` carries it out on the motors. The dora side (ports,
 status cadence, truth log) is the node's.
 
-- One control cycle per ``tick(now)`` at most every ``1/control_hz - CYCLE_SLACK_S``: a faster tick (L1 ticks
+- One control cycle per ``tick(now)`` at most every ``(1 - CYCLE_SLACK) / control_hz`` (15 ms at 50 Hz): a faster tick (L1 ticks
   every 10 ms, the arm runs at 50 Hz) does not send more commands or move faster. Between cycles ``tick`` returns
   ``None`` and the node sends nothing.
 - Each cycle: read the motors, give the core the measured position (velocity unknown: the motors' reported
@@ -40,7 +40,7 @@ from dora_moveit.controller.messages import (
     order_by_description,
 )
 
-CYCLE_SLACK_S = 0.001  # a tick this much early still starts the next control cycle (timer jitter)
+CYCLE_SLACK = 0.25  # a tick up to this fraction of a period early still starts the next cycle (jitter)
 FIRST_SETPOINT_TOLERANCE = 0.05  # rad
 FAR_FROM_MEASURED = "far_from_measured"
 
@@ -64,6 +64,7 @@ class B601Adapter:
         self.arm, self.core, self.chain, self.enabled, self.wall = arm, core, chain, bool(enabled), wall
         self.names = core.spec[chain]
         self.period = 1.0 / arm.hw.control_hz
+        self.gate = (1.0 - CYCLE_SLACK) * self.period  # a 20 ms tick 0-3 ms late is still every cycle
         self._last_cycle: Optional[float] = None
         self._hw_fault = False  # the current latch came from (or met) a hardware fault: damp
         self._first = True  # the next followed setpoint is the first since start or release
@@ -111,7 +112,7 @@ class B601Adapter:
     def tick(self, now: float) -> Optional[Tuple[JointState, ArmStatus]]:
         """One control cycle if it is due (else ``None``): read, update the core, drive. Returns the state and
         status to send."""
-        if self._last_cycle is not None and now - self._last_cycle < self.period - CYCLE_SLACK_S:
+        if self._last_cycle is not None and now - self._last_cycle < self.gate:
             return None
         self._last_cycle = now
         fault = self.arm.read(now)

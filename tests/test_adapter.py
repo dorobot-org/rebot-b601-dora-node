@@ -86,8 +86,25 @@ def test_tick_returns_none_between_control_cycles():
     bus, arm, ad, clock = make()
     assert ad.tick(0.0) is not None
     assert ad.tick(0.010) is None
-    assert ad.tick(PERIOD - 0.001) is not None  # 1 ms early still counts as the next cycle
-    assert ad.tick(PERIOD - 0.001 + 0.005) is None
+    assert ad.tick(0.75 * PERIOD) is not None  # up to a quarter period early still counts as the next cycle
+    assert ad.tick(0.75 * PERIOD + 0.010) is None
+
+
+def test_jittered_20ms_ticks_run_almost_every_cycle():
+    # the dataflows tick every 20 ms; dora delivers them 0-3 ms late: (nearly) every tick must be a cycle
+    bus, arm, ad, clock = make()
+    rng = np.random.default_rng(1)
+    times = [k * 0.020 + rng.uniform(0.0, 0.003) for k in range(500)]  # 10 s
+    ran = [ad.tick(t) is not None for t in times]
+    assert sum(ran) >= 0.98 * len(times)
+
+
+def test_10ms_ticks_give_20ms_cycles():
+    bus, arm, ad, clock = make()
+    cycle_times = [k * 0.010 for k in range(1000) if ad.tick(k * 0.010) is not None]
+    gaps = np.diff(cycle_times)
+    assert np.all(gaps >= 0.015 - 1e-9)  # never two cycles within 15 ms
+    assert np.all(np.abs(gaps - 0.020) <= 0.010 + 1e-9)  # every 20 ms, +- one tick
 
 
 def test_accel_limited_from_rest():

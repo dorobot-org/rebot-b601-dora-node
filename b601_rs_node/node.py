@@ -97,18 +97,26 @@ class LegacyPorts:
         return q, self.adapter.arm.qd.copy(), self.status(now)
 
 
-def main():  # pragma: no cover - needs the dora runtime
-    import pyarrow as pa
+def _dora_node():  # pragma: no cover - needs the dora runtime
     from dora import Node
 
+    return Node()
+
+
+def main(node_factory=_dora_node):
+    """Everything that can fail is built before the motors are switched on, and from the switch-on on, close()
+    (damp until still, then disable) always runs."""
+    import pyarrow as pa
+
     arm, enable = build_controller()
-    arm.start(enable=enable)
-    print(f"[b601_rs] started, motors {'ENABLED (holding)' if enable else 'NOT enabled (read only)'}", flush=True)
-    ports = LegacyPorts(arm, enable)
-    node = Node()
-    last_status = None
     try:
-        for event in node:
+        ports = LegacyPorts(arm, enable)
+        node = node_factory()
+        arm.start(enable=enable)
+        print(f"[b601_rs] started, motors {'ENABLED (holding)' if enable else 'NOT enabled (read only)'}",
+              flush=True)
+        last_status = None
+        for event in node:  # pragma: no cover - needs the dora runtime
             if event["type"] == "STOP":
                 break
             if event["type"] != "INPUT":
@@ -134,7 +142,7 @@ def main():  # pragma: no cover - needs the dora runtime
                 node.send_output("arm_status", pa.array(list(json.dumps(status).encode()), type=pa.uint8()))
                 last_status = key
     finally:
-        arm.close()  # damps until still (at most 8 s), then disables
+        arm.close()  # damps until still (at most 8 s), then disables; only disables if never enabled
         print("[b601_rs] motors disabled", flush=True)
 
 
