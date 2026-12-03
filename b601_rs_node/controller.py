@@ -153,7 +153,8 @@ class ArmController:
           enabled with the damp frame (kp 0), because disabling a sinking arm would drop it.
 
         Never raises for a dead bus (it is reported and the disable is tried). An interrupt (KeyboardInterrupt,
-        SystemExit) while damping leaves the motors damping and is raised again."""
+        SystemExit) while damping leaves the motors damping and is raised again; one while not enabled closes the
+        bus as usual (no MIT frame) and is raised again."""
         disable = True
         try:
             if self.enabled:
@@ -161,6 +162,12 @@ class ArmController:
         except Exception as e:  # noqa: BLE001 - e.g. the CAN interface went down: disable as far as possible
             print(f"[b601_rs] WARNING: damping on exit failed: {e}", file=sys.stderr, flush=True)
         except BaseException:
+            if not self.enabled:  # nothing was damping: never send MIT frames to motors not enabled; close as usual
+                try:
+                    self.bus.close()
+                finally:
+                    self.enabled = False
+                raise
             try:  # the interrupt may have come before or inside a damp frame: make sure every motor has it
                 self._send_damp()
             except Exception:  # noqa: BLE001 - a dead bus: nothing more can reach the motors

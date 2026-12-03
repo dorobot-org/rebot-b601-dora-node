@@ -462,3 +462,47 @@ def test_interrupt_inside_the_damp_frame_still_damps_every_motor(after):
     assert bus.fired
     assert all(bus.last_kp(j) == 0.0 for j in HW.joints)
     assert bus.enabled is True and bus.disabled_at is None
+
+
+class InterruptOnCloseArm(ArmController):
+    """An interrupt (Ctrl-C, SIGTERM) arrives at the start of close(), as it can between any two statements: the
+    first read of ``enabled`` inside close() raises KeyboardInterrupt."""
+
+    armed = False
+
+    @property
+    def enabled(self):
+        if self.armed:
+            self.armed = False
+            raise KeyboardInterrupt
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value):
+        self._enabled = value
+
+
+@pytest.mark.parametrize("enable_fails", [False, True], ids=["read_only", "enable_failed_partway"])
+def test_interrupt_during_a_close_without_enabled_motors_sends_no_mit_frame(capsys, enable_fails):
+    # never send MIT frames to motors that were not enabled; there is no damping to leave: disable as usual
+    class HalfEnableBus(FakeBus):
+        def enable_all(self):
+            super().enable_all()
+            raise RuntimeError("enable ack timeout on joint4")
+
+    clock = FakeClock()
+    bus = (HalfEnableBus if enable_fails else FakeBus)(HW, start_joints=START)
+    arm = InterruptOnCloseArm(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    if enable_fails:
+        with pytest.raises(RuntimeError):
+            arm.start(enable=True)
+    else:
+        arm.start(enable=False)
+    n = len(bus.commands)
+    arm.armed = True
+    with pytest.raises(KeyboardInterrupt):
+        arm.close()
+    assert not arm.armed  # the interrupt did come inside close()
+    assert bus.commands[n:] == []
+    assert bus.disable_calls >= 1 and bus.enabled is False
+    assert "left damping" not in capsys.readouterr().err
