@@ -62,17 +62,25 @@ class ArmController:
     # ---------------------------------------------------------------- lifecycle
     def start(self, enable: bool) -> None:
         self.bus.open()
+        self._seed()
+        if enable:
+            self.enable()
+
+    def enable(self) -> None:
+        """Power the motors (after start): reads again, then holds where the arm is."""
+        self._seed()
+        self.bus.set_mode_mit()
+        self.bus.enable_all()
+        self.enabled = True
+        self._send_hold()
+
+    def _seed(self) -> None:
         missing = self._read()
         if missing:
             raise RuntimeError(f"no feedback from {', '.join(missing)}: check power, CAN wiring and motor IDs")
         self._stale[:] = 0
         self.cmd = self.q.copy()
         self.target = self.q.copy()
-        if enable:
-            self.bus.set_mode_mit()
-            self.bus.enable_all()
-            self.enabled = True
-            self._send_hold()
 
     def close(self) -> None:
         self.bus.close()

@@ -18,11 +18,19 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 
 
-def run(arm, hold_s, damp_s, out=print, sleep=time.sleep):
-    """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, estop}."""
+def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None):
+    """Hold `hold_s` s, damp `damp_s` s, disable. Returns {start, hold_max_error, sink, estop}.
+
+    min_lift: refuse to enable unless joint2 (shoulder) reads at least this (rad): for the lifted-pose test.
+    """
     dt = 1.0 / arm.hw.control_hz
     try:
-        arm.start(enable=True)
+        arm.start(enable=False)
+        out(f"read (motors off): {np.round(arm.q, 4).tolist()}")
+        if min_lift is not None and arm.q[1] < min_lift:
+            raise RuntimeError(f"joint2 reads {arm.q[1]:.3f} rad, below --min-lift {min_lift}: "
+                               "lift the arm first. Motors not enabled.")
+        arm.enable()
         start = arm.q.copy()
         out(f"enabled, holding at {np.round(start, 4).tolist()}")
         worst = 0.0
@@ -55,9 +63,11 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--hold", type=float, default=5.0, help="seconds")
     p.add_argument("--damp", type=float, default=2.0, help="seconds")
+    p.add_argument("--min-lift", type=float, default=None,
+                   help="refuse to enable unless joint2 reads at least this (rad)")
     a = p.parse_args(argv)
     arm, _ = build_controller({"B601_BUS": "motorbridge"})
-    run(arm, a.hold, a.damp)
+    run(arm, a.hold, a.damp, min_lift=a.min_lift)
 
 
 if __name__ == "__main__":

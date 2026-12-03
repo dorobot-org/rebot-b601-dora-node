@@ -31,3 +31,20 @@ def test_no_feedback_refuses_to_enable():
     with pytest.raises(RuntimeError, match="joint2"):
         run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None)
     assert bus.enable_calls == 0
+
+
+def test_min_lift_refuses_to_enable_at_rest():
+    # P2b-2 (2026-12-02): the arm was still at rest when the hold started; the lifted-pose test needs it lifted
+    bus = FakeBus(HW, start_joints=[0.0, -0.02, 0.0, 0.0, 0.0, 0.0])
+    arm = ArmController(bus, HW, *LIM)
+    lines = []
+    with pytest.raises(RuntimeError, match="joint2"):
+        run(arm, hold_s=0.1, damp_s=0.1, out=lines.append, sleep=lambda s: None, min_lift=0.3)
+    assert bus.enable_calls == 0
+
+
+def test_min_lift_met_enables():
+    bus = FakeBus(HW, start_joints=[0.0, 0.5, 0.8, 0.0, 0.0, 0.0])
+    arm = ArmController(bus, HW, *LIM)
+    report = run(arm, hold_s=0.1, damp_s=0.1, out=lambda s: None, sleep=lambda s: None, min_lift=0.3)
+    assert report["estop"] is True and bus.enable_calls == 1
