@@ -1,0 +1,17 @@
+# B601-RS real arm, READ ONLY (bring-up P5, see README): the contract node with the motors off, and a printer.
+# B601_ENABLE is "0" here, so the motors stay off even if the shell exports B601_ENABLE=1. Nothing sends setpoints.
+# Needs can0 up (README). Run from this directory:  dora run b601_rs_read.yml --stop-after 10s
+nodes:
+  - id: arm
+    path: ../nodes/b601_rs.py
+    inputs:
+      tick: dora/timer/millis/20
+    outputs: [arm_joint_state, arm_status]
+    env: {B601_BUS: motorbridge, B601_ENABLE: "0", ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}
+
+  - id: print_state
+    path: ../apps/print_state.py
+    inputs:
+      arm_joint_state: arm/arm_joint_state
+      arm_status: arm/arm_status
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}

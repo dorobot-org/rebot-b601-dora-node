@@ -95,3 +95,18 @@ def test_real_arm_arrival_tolerance(name):
 def test_arm_gate_node_is_the_core_gate():
     text = (REPO / "nodes" / "arm_gate.py").read_text()
     assert "from dora_moveit.safety.arm_gate import main" in text
+
+
+def test_read_only_flow_never_powers_the_motors():
+    # bring-up P5: the contract node on the real arm, motors off. B601_ENABLE is set to "0" in the flow, so an
+    # exported B601_ENABLE=1 in the shell cannot power the motors (the flow's env wins over the shell's)
+    nodes = load("b601_rs_read.yml")
+    assert set(nodes) == {"arm", "print_state"}
+    arm = nodes["arm"]
+    assert arm["path"] == "../nodes/b601_rs.py"
+    assert env(arm)["B601_ENABLE"] == "0" and env(arm)["B601_BUS"] == "motorbridge"
+    assert env(arm)["ROBOT_DESCRIPTION"] == "../arms/b601_rs.arm.yaml"
+    assert arm["inputs"] == {"tick": "dora/timer/millis/20"}  # nothing can send it a setpoint
+    printer = nodes["print_state"]
+    assert printer["path"] == "../apps/print_state.py"
+    assert printer["inputs"] == {"arm_joint_state": "arm/arm_joint_state", "arm_status": "arm/arm_status"}
