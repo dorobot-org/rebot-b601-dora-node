@@ -47,7 +47,9 @@ dora run b601_rs_fake.yml --stop-after 60s                     # the real node's
 ```
 
 Both run `apps/joint_moves.py`: home, three joint targets, home, through dora-moveit's `MoveGroup`, printing
-the arrival error of each. Expected: `done: 5/5 reached`, worst error a few hundredths of a radian.
+the measured error of each. A target counts as reached only when every joint is measured within 0.02 rad of
+it (dora-moveit's executor reports a trajectory complete when its interpolation ends, moved or not). Expected:
+`done: 5/5 reached`, worst error under 0.01 rad.
 
 ## The node
 
@@ -64,8 +66,9 @@ in MIT mode, with the gains and motor IDs of Seeed's LeRobot plugin for this arm
 - **Starts where the arm is.** It reads every joint before enabling (any joint missing: it does not enable),
   then holds that position. The first command after start must be within 0.05 rad of where the arm is,
   otherwise it is refused and the arm keeps holding.
-- **Limits.** Commands outside the description's limits, of the wrong length or not finite are refused (and
-  latch a fault). The command it sends moves toward the target no faster than the description's joint velocity.
+- **Limits.** A command within `limit_tolerance` (0.03 rad) outside a joint limit is clipped to the limit:
+  joints 2 and 3 rest on hard stops at about -0.022, just below the URDF's lower limit 0, and trajectories
+  start where the arm is. Further outside, of the wrong length or not finite: refused (and a fault latches). The command it sends moves toward the target no faster than the description's joint velocity.
 - **Estop** (the `estop` input, missing or stale feedback, or a tracking error over `max_tracking_error` for
   `tracking_breach_ticks` ticks): latched; the motors get damping only (kp 0). **The arm then sinks slowly under
   gravity**: it is not a brake. `release` clears it and holds where the arm is.

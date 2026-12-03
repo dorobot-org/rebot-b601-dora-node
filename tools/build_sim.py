@@ -14,7 +14,8 @@ from pathlib import Path
 import mujoco
 
 ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
-KP = (200.0, 300.0, 300.0, 80.0, 60.0, 40.0)
+KP = (1000.0, 1500.0, 1500.0, 400.0, 300.0, 200.0)  # stiff: the simulated arm settles within the app's 0.02 rad
+ARMATURE = 0.02  # reflected rotor inertia (kg m^2), also keeps the stiff wrist actuators stable at MuJoCo's 2 ms step
 
 
 def _spec(urdf: Path) -> "mujoco.MjSpec":
@@ -45,6 +46,7 @@ def build(urdf: Path) -> str:
     for name, kp in zip(ARM_JOINTS, KP):
         j = spec.joint(name)
         j.damping = [2.0, 0.0, 0.0]  # MuJoCo 4: polynomial coefficients; dora-mujoco overrides it anyway
+        j.armature = ARMATURE
         act = spec.add_actuator(name=f"act_{name}", target=name, trntype=mujoco.mjtTrn.mjTRN_JOINT)
         act.set_to_position(kp=kp)
         act.ctrlrange = j.range

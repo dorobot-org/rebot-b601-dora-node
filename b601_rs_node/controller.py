@@ -84,10 +84,15 @@ class ArmController:
         if q.shape != self.lower.shape:
             self.fault = f"command has {q.size} joints, expected {self.lower.size}"
             return False
-        bad = [m.joint for m, v, lo, hi in zip(self.hw.motors, q, self.lower, self.upper) if not lo <= v <= hi]
+        # Within limit_tolerance of a limit: clipped to it (an arm resting on a hard stop reads a little past the
+        # description's limit, and trajectories start where the arm is). Further out: refused.
+        tol = self.hw.limit_tolerance
+        bad = [m.joint for m, v, lo, hi in zip(self.hw.motors, q, self.lower, self.upper)
+               if not lo - tol <= v <= hi + tol]
         if bad or not np.all(np.isfinite(q)):
             self.fault = f"command outside joint limits: {', '.join(bad) or 'non-finite value'}"
             return False
+        q = np.clip(q, self.lower, self.upper)
         if self._first:
             far = float(np.max(np.abs(q - self.q)))
             if far > START_TOLERANCE:

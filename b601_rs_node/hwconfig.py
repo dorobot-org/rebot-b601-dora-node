@@ -33,6 +33,7 @@ class HwConfig:
     max_tracking_error: float
     tracking_breach_ticks: int
     stale_feedback_ticks: int
+    limit_tolerance: float
     motors: Tuple[MotorCfg, ...]
 
     @property
@@ -41,7 +42,7 @@ class HwConfig:
 
 
 _TOP = ("channel", "control_hz", "damp_kd_scale", "max_tracking_error", "tracking_breach_ticks",
-        "stale_feedback_ticks", "motors")
+        "stale_feedback_ticks", "limit_tolerance", "motors")
 _MOTOR = ("joint", "can_id", "feedback_id", "model", "kp", "kd", "direction", "offset")
 
 
@@ -59,4 +60,4 @@ def load_hw_config(path: Path) -> HwConfig:
                                float(m["kp"]), float(m["kd"]), float(m["direction"]), float(m["offset"])))
     return HwConfig(str(data["channel"]), float(data["control_hz"]), float(data["damp_kd_scale"]),
                     float(data["max_tracking_error"]), int(data["tracking_breach_ticks"]),
-                    int(data["stale_feedback_ticks"]), tuple(motors))
+                    int(data["stale_feedback_ticks"]), float(data["limit_tolerance"]), tuple(motors))

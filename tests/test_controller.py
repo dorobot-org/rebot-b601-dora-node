@@ -149,3 +149,22 @@ def test_first_target_near_measured_accepted_then_free():
     arm.tick()
     assert arm.set_target([0.51, 0.2, 0.3, 0.0, 0.0, 0.0])
     assert arm.set_target([1.0, 0.2, 0.3, 0.0, 0.0, 0.0])
+
+
+def test_command_just_outside_limits_clipped():
+    # P3 (2026-12-02): joints 2 and 3 rest on their stops a little below the URDF's lower limit 0 (-0.022), and
+    # the executor's trajectories start at the measured position. Within limit_tolerance: clipped, not refused.
+    assert HW.limit_tolerance == pytest.approx(0.03)
+    bus, arm = make(start_joints=(0.0, -0.022, -0.001, 0.0, 0.0, 0.0))
+    arm.start(enable=True)
+    assert arm.set_target([0.0, -0.022, -0.001, 0.0, 0.0, 0.0])
+    assert arm.fault is None
+    assert arm.target[1] == 0.0 and arm.target[2] == 0.0
+    assert arm.set_target([0.0, 0.05, 0.05, 0.0, 0.0, 0.0])
+
+
+def test_command_beyond_tolerance_still_refused():
+    bus, arm = make(start_joints=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    arm.start(enable=True)
+    assert not arm.set_target([0.0, -0.031, 0.0, 0.0, 0.0, 0.0])
+    assert "joint2" in arm.fault
