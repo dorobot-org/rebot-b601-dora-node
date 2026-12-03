@@ -39,15 +39,20 @@ def test_move_group_is_the_description_chain():
 
 
 class FakeGroup:
-    """Enough of MoveGroup for the probe: a go(wait=False) moves the arm 0.01 rad per poll until stopped."""
+    """Enough of MoveGroup for the probe: a go(wait=False) moves the arm 0.01 rad per poll until stopped.
 
-    def __init__(self, move_while_estopped=False):
+    ``_gate_status`` as arm_gate builds it: ``latch_reason`` is the reason of the gate's last estop request (an
+    estop request overwrites it), ``adapter.estop.reason`` the adapter's first latch reason (an estop while latched
+    keeps it), ``adapter.fault`` the adapter's fault (a hardware fault latches with the fault as its reason)."""
+
+    def __init__(self, move_while_estopped=False, on_estop=None):
         self.q = np.zeros(6)
         self.goal = None
         self.moving = False
         self.latched = False
         self.move_while_estopped = move_while_estopped
-        self._gate_status = {"latched": False}
+        self.on_estop = on_estop  # called after the probe's estop (e.g. a hardware fault during it)
+        self._gate_status = {"latched": False, "latch_reason": None, "adapter": {"estop": None, "fault": None}}
         self.calls = []
 
     def get_current_joint_values(self):
@@ -79,15 +84,29 @@ class FakeGroup:
         self.moving = False
         return True
 
+    def _latch(self, reason, fault=None):
+        self.latched = True
+        st = self._gate_status
+        st["latched"], st["latch_reason"] = True, reason
+        if st["adapter"]["estop"] is None:
+            st["adapter"]["estop"] = {"reason": reason, "state": "confirmed"}
+        if fault is not None:
+            st["adapter"]["fault"] = fault
+
+    def hardware_fault(self, fault):
+        """The adapter latches on a hardware fault (damps); the gate follows with the fault as its reason."""
+        self._latch(fault, fault=fault)
+
     def estop(self, reason):
         self.calls.append(("estop", reason))
-        self.latched = True
-        self._gate_status = {"latched": True}
+        self._latch(reason)
+        if self.on_estop is not None:
+            self.on_estop(self)
 
     def release(self):
         self.calls.append(("release",))
         self.latched = False
-        self._gate_status = {"latched": False}
+        self._gate_status = {"latched": False, "latch_reason": None, "adapter": {"estop": None, "fault": None}}
         return True
 
 
@@ -119,3 +138,68 @@ def test_probe_off_by_default():
 
     assert probe_enabled({}) is False and probe_enabled({"APP_PROBE": "0"}) is False
     assert probe_enabled({"APP_PROBE": "1"}) is True
+
+
+@pytest.mark.parametrize("when", ["before_the_probe", "before_the_estop", "while_estopped"])
+def test_probe_never_releases_a_hardware_fault_latch(when):
+    # final review I2: the probe's release must clear only its own estop, never a latch from a hardware fault
+    # (tracking_error, link_lost, ...): that one is the operator's to release, the arm damps until then
+    from apps.joint_moves import probe_ok, stop_probe
+
+    fault = "tracking_error:joint2"
+    group = FakeGroup()
+    if when == "before_the_probe":
+        group.hardware_fault(fault)
+    elif when == "before_the_estop":  # the fault latches mid-stop; the probe's estop then overwrites the gate's reason
+        real_stop = group.stop
+
+        def stop():
+            group.hardware_fault(fault)
+            return real_stop()
+
+        group.stop = stop
+    else:
+        group.on_estop = lambda g: g._gate_status["adapter"].update(fault="link_lost")
+    result = stop_probe(group, [0.4, 0.4, 0.5, 0.0, 0.0, 0.0])
+    assert ("release",) not in group.calls
+    assert result["release"] is False and result["go_after_release"] is False
+    assert result["aborted"] and not probe_ok(result)
+    assert group.latched  # left latched
+    if when == "before_the_probe":
+        assert group.calls == []  # nothing moved, no estop sent
+        assert fault in result["aborted"]
+    elif when == "before_the_estop":
+        assert fault in result["aborted"]
+    else:
+        assert "link_lost" in result["aborted"]
+    gos_after_estop = group.calls[[c[0] for c in group.calls].index("estop") + 1:] if when != "before_the_probe" else []
+    assert [c[0] for c in gos_after_estop] in (["go"], [])  # only the go that must fail while estopped
+
+
+def test_probe_release_requires_its_own_estop():
+    from apps.joint_moves import release_blocker
+
+    own = {"latched": True, "latch_reason": "app_probe",
+           "adapter": {"estop": {"reason": "app_probe", "state": "confirmed"}, "fault": None}}
+    assert release_blocker(own) is None
+    assert release_blocker(None) is not None
+    assert release_blocker({**own, "latched": False}) is not None
+    assert "op" in release_blocker({**own, "latch_reason": "op"})
+    assert "over_temperature:joint3" in release_blocker(
+        {**own, "adapter": {"estop": {"reason": "over_temperature:joint3", "state": "confirmed"},
+                            "fault": "over_temperature:joint3"}})
+    assert "link_lost" in release_blocker({**own, "adapter": {**own["adapter"], "fault": "link_lost"}})
+    assert release_blocker({**own, "adapter": None}) is not None
+
+
+def test_probe_runs_only_after_five_reached_moves_and_no_latch():
+    from apps.joint_moves import probe_blocker
+
+    free = {"latched": False, "latch_reason": None, "adapter": {"estop": None, "fault": None}}
+    five = [("home", True, 0.0), ("a", True, 0.01), ("b", True, 0.01), ("c", True, 0.01), ("home", True, 0.0)]
+    assert probe_blocker(five, free) is None
+    assert "b" in probe_blocker(five[:2] + [("b", False, 0.3)] + five[3:], free)
+    assert probe_blocker(five[:4], free) is not None  # not all five
+    assert "tracking_error:joint2" in probe_blocker(
+        five, {"latched": True, "latch_reason": "tracking_error:joint2", "adapter": None})
+    assert probe_blocker(five, None) is not None

@@ -74,7 +74,11 @@ Both run `apps/joint_moves.py`: home, three joint targets, home, through dora-mo
 measured error of each. The executor reports a motion `succeeded` only after measured arrival within its
 `ARRIVAL_TOLERANCE`; the app judges the arrival once more from `arm_joint_state`. Expected: `done: 5/5 reached`,
 worst error under 0.01 rad. `APP_PROBE=1` then stops a motion mid-way, estops (a `go` must fail and the arm must
-not move), releases and moves again, and prints one `[joint_moves] probe: PASS|FAIL ...` line.
+not move), releases and moves again, and prints one `[joint_moves] probe: PASS|FAIL ...` line. The probe releases
+only its own estop: it runs only after `done: 5/5 reached` with the gate not latched (else `probe: NOT RUN (...)`),
+and before its release it checks that the gate's latch reason and the adapter's estop reason are both `app_probe`
+and the adapter reports no fault (else `probe: ABORTED (...)`, no release sent, the arm stays latched: a latch from
+a hardware fault damps until the operator releases it).
 
 Wiring of every flow: `trajectory_executor/setpoint_out -> arm_gate -> arm/joint_setpoint`, and the app's stop,
 estop and release requests through the same gate; the arm's `arm_joint_state` and `arm_status` feed the gate, the
@@ -355,7 +359,7 @@ prints its level with the selection, for example
 | P5 read through the node | no | `cd dataflows && dora run b601_rs_read.yml --stop-after 10s` | `[print_state]` lines with all six joints, near 0 at rest (joints 2 and 3 about -0.022), `enabled=False`, no fault; at the end `read only: the motors were never enabled` |
 | P6 L1, powered, no motion | yes | Three runs, each its own go, each with `W=build/real/<name>-$(date +%Y%m%d-%H%M%S); mkdir -p $W` first: `$L1 $REAL --work $W --only A1` (name `p6-a1`), `$L1 $REAL --work $W --only A2.state_rate` (`p6-a2-state`), `$L1 $REAL --work $W --only A2.status_rate` (`p6-a2-status`). Each runs only the 3 s `boot` scenario; `--only A2` would run every scenario | Each `level: L1 PASS (overridden: arrival_tolerance=0.04) (partial: --only ...)`; the arm does not move; each ends with `[b601_rs] motors disabled`; the failure grep prints nothing |
 | P7 L1, motion | yes | One at a time, each its own go, each in a fresh `W` (`p7-a3`, ...): `$L1 $REAL --work $W --only <x>` for `A3`, `A4`, `A5`, `A6`, `A7`, `A8`. Once all pass, the whole L1 in one run (`W=build/real/p7-all-...`): `$L1 $REAL --work $W`. This full run, with `--confirm-each` from `$REAL`, is the real-arm L1 record | Each PASS and the failure grep prints nothing. See below for what each does |
-| P8 moves through the gate | yes | `cd dataflows && dora run b601_rs_real_full.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `APP_PROBE=1 dora run b601_rs_real_full.yml` | First: `done: 5/5 reached` (its first move goes to home, all zeros, from wherever P7 left joint 1 and the wrist). With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warnings: see the rules) |
+| P8 moves through the gate | yes | `cd dataflows && dora run b601_rs_real_full.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `APP_PROBE=1 dora run b601_rs_real_full.yml` | First: `done: 5/5 reached` (its first move goes to home, all zeros, from wherever P7 left joint 1 and the wrist). With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. `probe: NOT RUN (...)` or `probe: ABORTED (...)` is a fail: the arm stays latched (holding for the probe's estop, damping for a hardware fault: support a lifted arm); Ctrl-C once as below and report. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warnings: see the rules) |
 
 #### What L1 does with this arm (P7)
 
