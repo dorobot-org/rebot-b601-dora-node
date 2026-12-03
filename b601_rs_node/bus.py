@@ -4,8 +4,9 @@ MotorBridgeBus drives the RobStride motors through motorbridge (socketcan). Fake
 Neither ever calls anything that moves the arm on its own (no zeroing, no homing).
 """
 
-import sys
 from typing import Dict, Optional, Tuple
+
+from b601_rs_node.console import say
 
 State = Tuple[float, float, float, bool]  # pos, vel, t_mos, fresh
 
@@ -108,7 +109,7 @@ class MotorBridgeBus:
             try:
                 self.ctrl.disable_all()
             except self._mb.CallError as e:  # e.g. the interface went down: nothing more can reach the motors
-                print(f"[b601_rs] WARNING: disable on close failed: {e}", file=sys.stderr, flush=True)
+                say(f"[b601_rs] WARNING: disable on close failed: {e}")
                 sent = False
             self.ctrl.close()
             self.ctrl = None

@@ -139,9 +139,16 @@ What it does:
   damp frame (a RobStride motor keeps executing its last MIT frame, so it keeps braking; disabling would drop the
   arm), and the node prints `[b601_rs] WARNING: arm still sinking after 8 s; motors left damping (kp 0) — support
   the arm and cut the 48 V once it rests`, then as its last line `[b601_rs] WARNING: motors left damping (kp 0),
-  not disabled: support the arm and cut the 48 V once it rests`. The other last lines: `[b601_rs] read only: the
-  motors were never enabled`, and `[b601_rs] WARNING: the disable did not reach the motors: they may still be
-  enabled (cut the 48 V)` (CAN down).
+  not disabled: support the arm and cut the 48 V once it rests`. **A bus error while damping** (sending the damp
+  frame or reading fails, e.g. ENOBUFS on gs_usb, or the CAN interface is down) is reported once
+  (`[b601_rs] WARNING: bus error while damping on exit: ...`); damping goes on and stillness counts again only
+  from error-free readings. Still afterwards: disabled as usual. Not still within the 8 s, or the bus still failing:
+  **never disabled** (a bus that failed once may carry the disable and drop a lifted arm; a dead one carries
+  neither): the damp frame is sent once more and the last line is `[b601_rs] WARNING: damping on exit failed (bus
+  error): motors not disabled, left on the last frame that reached them — support the arm and cut the 48 V once it
+  rests`. The other last lines: `[b601_rs] read only: the motors were never enabled`, and `[b601_rs] WARNING: the
+  disable did not reach the motors: they may still be enabled (cut the 48 V)` (the arm was still, but the
+  disable failed). The exit lines cannot raise (a broken pipe after `dora run` died drops them).
 
 Environment of the node:
 
@@ -208,8 +215,9 @@ dataflow from the hard stops reached 0/5 (`waypoint_out_of_limits`). dora-moveit
   motors that disables them, so a lifted arm falls. Until then: on `link_lost`, cut the 48 V. After a CAN drop
   `can0` must be brought up again (`sudo ip link set can0 up`).
 - **Exit takes up to 8 s, and may end with the motors left damping.** On exit the node damps until the arm is
-  still, at most 8 s, then disables. An arm still sinking after 8 s is left damping, not disabled (see The node):
-  support the arm and cut the 48 V once it rests.
+  still, at most 8 s, then disables. An arm still sinking after 8 s, or a bus error during the damping, leaves
+  the motors damping (or on their last frame), not disabled (see The node): support the arm and cut the 48 V once
+  it rests.
 - **Ctrl-C under `dora run`** (the dataflows): press Ctrl-C **once** and wait, at most 10 s, for
   `[b601_rs] motors disabled` (or the left-damping warning). dora sends SIGTERM 10 s after its STOP and SIGKILL 5 s
   later. **A second Ctrl-C kills the node at once**: if it was damping, the motors keep the damp frame (enabled,
@@ -253,6 +261,10 @@ Rules for every step:
   - `WARNING: no feedback for the 8 s of damping on exit`: the CAN link was lost during the exit damping, and this
     line is the only sign of it (no `fault=` line follows; the node has stopped). Nothing is known about the arm;
   - `WARNING: interrupted while damping on exit` (it comes with the `ERROR: closing the arm failed` line);
+  - `WARNING: bus error while damping on exit` (the CAN bus failed; if the arm came to rest afterwards the node
+    still ends with `motors disabled`) or `WARNING: damping on exit failed (bus error)` (the motors were not
+    disabled and may hold their last frame: damp, or hold/track if no damp frame got through). **Support the arm,
+    cut the 48 V once it rests**, and stop the run;
   - a node or `dora run` that does not end within 15 s of Ctrl-C, or a second Ctrl-C pressed while the arm was
     lifted or moving.
 
@@ -317,7 +329,8 @@ grep -hE 'fault=(link_lost|over_temperature|tracking_error)|WARNING|ERROR|did no
 
 (Only the two `motors left damping` lines of an arm still sinking after 8 s are excluded: they are handled as in
 the rules above, not as failures. The other exit warnings stay visible: `no feedback for the 8 s of damping on
-exit` and `interrupted while damping on exit` are cut-at-once cases. dora's own `WARN ... dropping event` lines
+exit` and `interrupted while damping on exit` are cut-at-once cases, and `bus error while damping on exit` /
+`damping on exit failed (bus error)` mean support the arm and cut once it rests. dora's own `WARN ... dropping event` lines
 are expected and not matched.)
 
 **`--confirm-each`: one Enter per scenario.** Before each scenario the runner prints
@@ -327,7 +340,8 @@ are expected and not matched.)
    scenario, its last line in the second terminal is `[b601_rs] motors disabled`. If it was `motors left damping`
    after `arm still sinking after 8 s`, the motors still hold the damp frame (kp 0): handle it as in the rules
    (rest, cut the 48 V, 48 V on) first. After `no feedback for the 8 s of damping on exit` or `interrupted while
-   damping on exit`: cut the 48 V at once and stop the run.
+   damping on exit`: cut the 48 V at once and stop the run. After `bus error while damping on exit` or `damping on
+   exit failed (bus error)`: support the arm, cut the 48 V once it rests, and stop the run.
 2. From the second prompt on: the failure grep prints nothing. At the first prompt there are no logs yet.
 
 `q` + Enter, Ctrl-D or Ctrl-C stops the run: no further scenario, no report, exit 130. The prompt is written to

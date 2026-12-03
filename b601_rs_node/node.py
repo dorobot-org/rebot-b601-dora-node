@@ -38,6 +38,7 @@ from typing import Callable, Optional, Tuple
 
 from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
+from b601_rs_node.console import say
 from b601_rs_node.controller import EXIT_LINES, ArmController
 from b601_rs_node.hwconfig import load_hw_config
 
@@ -210,14 +211,13 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
             # if the motors were enabled: damp until still (at most 8 s), then disable; not still: leave damping
             outcome = arm.close()
         except BaseException:
-            print("[b601_rs] ERROR: closing the arm failed: the motors may still be enabled (cut the 48 V)",
-                  file=sys.stderr, flush=True)
+            say("[b601_rs] ERROR: closing the arm failed: the motors may still be enabled (cut the 48 V)")
             raise
         finally:
             if ports is not None:
                 ports.close()
         text, warn = EXIT_LINES[outcome]
-        print(f"[b601_rs] {text}", file=sys.stderr if warn else sys.stdout, flush=True)
+        say(f"[b601_rs] {text}", err=warn)
 
 if __name__ == "__main__":
     main()

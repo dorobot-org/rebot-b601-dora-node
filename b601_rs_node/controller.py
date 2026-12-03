@@ -17,16 +17,18 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   kp 0 and damping only, no feedforward (the arm sinks slowly under gravity); ``none``: nothing. Without
   ``enable`` nothing is ever sent.
 - ``close()``: if enabled, ``exit_damp`` (damp until still, at most 8 s), then disable; an arm not seen still
-  after 8 s is left damping (kp 0), not disabled (disabling would drop it). A dead bus (CAN interface down) is
-  reported, not raised. It returns what happened (``EXIT_LINES``).
+  after 8 s is left damping (kp 0), not disabled (disabling would drop it). A bus error while damping (a dead or
+  failing bus) is reported, not raised, and never followed by a disable: the motors are left on the last frame
+  that reached them (``damp_failed``). It returns what happened (``EXIT_LINES``).
 """
 
-import sys
 import time
 from collections import deque
 from typing import Callable, Optional
 
 import numpy as np
+
+from b601_rs_node.console import say
 
 FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
 MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods (a missed tick + jitter)
@@ -38,6 +40,8 @@ EXIT_LINES = {
     "not_disabled": ("WARNING: the disable did not reach the motors: they may still be enabled (cut the 48 V)", True),
     "damping": ("WARNING: motors left damping (kp 0), not disabled: support the arm and cut the 48 V once it "
                 "rests", True),
+    "damp_failed": ("WARNING: damping on exit failed (bus error): motors not disabled, left on the last frame that "
+                    "reached them — support the arm and cut the 48 V once it rests", True),
 }
 
 
@@ -75,6 +79,7 @@ class ArmController:
         self._t_drive: Optional[float] = None
         self._stale = np.zeros(n, dtype=int)
         self._breach = 0
+        self.exit_error: Optional[BaseException] = None  # the first bus error while damping on exit
 
     # ---------------------------------------------------------------- reading
     def _poll(self):
@@ -150,17 +155,25 @@ class ArmController:
         - ``"never_enabled"``: read only; the disable went out as a read, nothing was ever powered;
         - ``"not_disabled"``: the bus could not send the disable (reported); the motors may still be enabled;
         - ``"damping"``: the arm was not seen still within ``exit_damp``'s ``max_s``: the motors are left
-          enabled with the damp frame (kp 0), because disabling a sinking arm would drop it.
+          enabled with the damp frame (kp 0), because disabling a sinking arm would drop it;
+        - ``"damp_failed"``: a bus error while damping (sending the damp frame or reading) and the arm not seen
+          still afterwards, or ``exit_damp`` itself failed: the damp frame is sent once more (best effort) and the
+          motors are left on the last frame that reached them, never disabled. A bus that failed once may carry
+          the disable and drop a lifted arm; a dead bus (CAN interface down) carries neither, so there is nothing
+          to gain from trying the disable after a damping error.
 
-        Never raises for a dead bus (it is reported and the disable is tried). An interrupt (KeyboardInterrupt,
-        SystemExit) while damping leaves the motors damping and is raised again; one while not enabled closes the
-        bus as usual (no MIT frame) and is raised again."""
-        disable = True
+        Never raises for a dead or failing bus (it is reported). An interrupt (KeyboardInterrupt, SystemExit)
+        while damping leaves the motors damping and is raised again; one while not enabled closes the bus as usual
+        (no MIT frame) and is raised again. The warnings cannot raise (``say``)."""
+        left = None  # None: disable; "damping" / "damp_failed": leave the motors as they are
         try:
             if self.enabled:
-                disable = self.exit_damp()
-        except Exception as e:  # noqa: BLE001 - e.g. the CAN interface went down: disable as far as possible
-            print(f"[b601_rs] WARNING: damping on exit failed: {e}", file=sys.stderr, flush=True)
+                self.exit_error = None
+                if not self.exit_damp():
+                    left = "damp_failed" if self.exit_error is not None else "damping"
+        except Exception as e:  # noqa: BLE001 - exit_damp failed outside its own error handling: never disable
+            left = "damp_failed"
+            say(f"[b601_rs] WARNING: damping on exit failed: {e!r}")
         except BaseException:
             if not self.enabled:  # nothing was damping: never send MIT frames to motors not enabled; close as usual
                 try:
@@ -172,13 +185,24 @@ class ArmController:
                 self._send_damp()
             except Exception:  # noqa: BLE001 - a dead bus: nothing more can reach the motors
                 pass
-            print("[b601_rs] WARNING: interrupted while damping on exit; motors left damping (kp 0) — support the "
-                  "arm and cut the 48 V once it rests", file=sys.stderr, flush=True)
+            say("[b601_rs] WARNING: interrupted while damping on exit; motors left damping (kp 0) — support the "
+                "arm and cut the 48 V once it rests")
             self.bus.close(disable=False)
             raise
-        if not disable:
+        if left == "damp_failed":
+            try:  # best effort: if the bus is back, every motor ends on the damp frame
+                self._send_damp()
+            except Exception:  # noqa: BLE001 - still failing: the motors keep the last frame that reached them
+                pass
+            finally:
+                try:
+                    self.bus.close(disable=False)
+                except Exception:  # noqa: BLE001
+                    pass
+            return left
+        if left == "damping":
             self.bus.close(disable=False)
-            return "damping"
+            return left
         try:
             sent = self.bus.close()
         finally:
@@ -194,20 +218,32 @@ class ArmController:
 
         While ``read`` reports ``link_lost`` the reading is frozen (no fresh feedback) and says nothing about
         motion: stillness is not judged and the samples so far are dropped, so without feedback the arm is damped
-        for the full ``max_s``; once the feedback is back, ``still_s`` of fresh samples are needed again."""
+        for the full ``max_s``; once the feedback is back, ``still_s`` of fresh samples are needed again.
+
+        A bus error (an ``Exception`` from sending the damp frame or from reading) is handled the same way: the
+        cycle's sample does not count (without the damp frame a still reading may be the motors holding), the
+        samples so far are dropped and damping goes on until ``max_s``. The first error is reported once and kept
+        in ``exit_error``; stillness is then judged from error-free fresh samples only."""
         t0 = self.clock()
         history = deque([(t0, self.q.copy())])
         while True:
-            self.drive("damp", None, self.clock())
+            ok = self._exit_try(lambda: self.drive("damp", None, self.clock()))
             self.sleep(self.period)
             now = self.clock()
-            fault = self.read(now)  # other faults do not matter here: damping is all that is left to do
-            if fault == "link_lost":
+            fault = None
+            try:
+                fault = self.read(now)  # other faults do not matter here: damping is all that is left to do
+            except Exception as e:  # noqa: BLE001 - a bus error: as a missed reading
+                ok = self._exit_failed(e)
+            if not ok or fault == "link_lost":
                 history.clear()
                 if now - t0 >= max_s:
-                    print(f"[b601_rs] WARNING: no feedback for the {max_s:g} s of damping on exit; motors left "
-                          "damping (kp 0) — support the arm and cut the 48 V once it rests",
-                          file=sys.stderr, flush=True)
+                    if ok:
+                        say(f"[b601_rs] WARNING: no feedback for the {max_s:g} s of damping on exit; motors left "
+                            "damping (kp 0) — support the arm and cut the 48 V once it rests")
+                    else:
+                        say(f"[b601_rs] WARNING: bus error still at the end of the {max_s:g} s of damping on exit; "
+                            "motors not disabled — support the arm and cut the 48 V once it rests")
                     return False
                 continue
             history.append((now, self.q.copy()))
@@ -216,9 +252,24 @@ class ArmController:
             if history[0][0] <= now - still_s and all(np.max(np.abs(q - self.q)) < still_eps for _, q in history):
                 return True
             if now - t0 >= max_s:
-                print(f"[b601_rs] WARNING: arm still sinking after {max_s:g} s; motors left damping (kp 0) — "
-                      "support the arm and cut the 48 V once it rests", file=sys.stderr, flush=True)
+                say(f"[b601_rs] WARNING: arm still sinking after {max_s:g} s; motors left damping (kp 0) — "
+                    "support the arm and cut the 48 V once it rests")
                 return False
+
+    def _exit_try(self, send) -> bool:
+        try:
+            send()
+            return True
+        except Exception as e:  # noqa: BLE001 - a bus error while damping on exit
+            return self._exit_failed(e)
+
+    def _exit_failed(self, e: Exception) -> bool:
+        """Note a bus error while damping on exit (reported once); returns False (the cycle does not count)."""
+        if self.exit_error is None:
+            self.exit_error = e
+            say(f"[b601_rs] WARNING: bus error while damping on exit: {e!r}; damping goes on, stillness is judged "
+                "again from error-free readings")
+        return False
 
     # ---------------------------------------------------------------- commands
     def drive(self, kind: str, target: Optional[np.ndarray], now: float) -> None:

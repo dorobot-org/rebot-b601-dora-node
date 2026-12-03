@@ -413,13 +413,159 @@ class DeadBus(FakeBus):
 
 
 def test_close_survives_a_dead_bus_while_damping(capsys):
+    # no damp frame goes out: the arm's stillness says nothing (the motors may hold their last hold frame), so
+    # it is never judged still; after 8 s the motors are left as they are, never disabled (a bus that only failed
+    # for a while would carry the disable and drop a lifted arm; a dead one carries nothing either way)
     bus = DeadBus(HW, start_joints=START)
     bus, arm, clock = make(bus=bus)
     bus.enable_all()  # enabled as start() would have (whose hold frame would already fail here)
     arm.enabled = arm.enable_attempted = True
-    assert arm.close() == "disabled"  # damping failed, the disable (FakeBus.close) still went out
-    assert bus.enabled is False and arm.enabled is False
-    assert "Network is down" in capsys.readouterr().err
+    assert arm.close() == "damp_failed"
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert 8.0 <= clock() <= 8.0 + 2 * DT
+    err = capsys.readouterr().err
+    assert "Network is down" in err
+    assert err.count("bus error while damping on exit") == 1  # reported once, not once per cycle
+
+
+class FailingDampBus(SinkingBus):
+    """The sinking arm; sending a damp frame raises OSError from `t0` s on the clock for `n` frames (one motor's
+    send each; n=None: for good)."""
+
+    def __init__(self, *args, t0=1.0, n=1, **kw):
+        super().__init__(*args, **kw)
+        self.t0, self.n, self.raised = t0, n, 0
+
+    def send_mit(self, joint, pos, vel, kp, kd, tau):
+        if kp == 0.0 and self.clock() >= self.t0 and (self.n is None or self.raised < self.n):
+            self.raised += 1
+            raise OSError(105, "No buffer space available")
+        super().send_mit(joint, pos, vel, kp, kd, tau)
+
+
+def make_failing(until, **kw):
+    clock = FakeClock()
+    bus = FailingDampBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=until, **kw)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=True)
+    return bus, arm, clock
+
+
+def test_a_transient_bus_error_while_damping_never_disables_a_sinking_arm(capsys):
+    # final review I1: one OSError 1 s into the exit damping of a lifted, still-sinking arm used to disable it
+    bus, arm, clock = make_failing(until=1e9)
+    n = len(bus.commands)
+    outcome = arm.close()
+    assert bus.raised == 1
+    assert outcome == "damp_failed" and outcome != "disabled"
+    assert bus.disabled_at is None and bus.disable_calls == 0 and bus.enabled is True
+    assert 8.0 <= clock() <= 8.0 + 2 * DT  # damped all along, not cut short at 1 s
+    later = [c for c in bus.commands[n:] if c[0] == "joint2"]
+    assert len(later) > 8.0 / DT * 0.9 and all(c[3] == 0.0 for c in later)  # kept being damped
+    assert all(bus.last_kp(j) == 0.0 for j in HW.joints)  # every motor ends on the damp frame
+    assert bus.motor_pos("joint2") < 1.0 - 0.7  # it kept sinking (braked), it was never dropped
+    err = capsys.readouterr().err
+    assert "No buffer space available" in err
+
+
+def test_a_transient_bus_error_restarts_the_stillness_count():
+    # the arm comes to rest at 1.8 s (still at ~2.3 s without the error); an error at 2.0 s: stillness needs
+    # 0.5 s of error-free readings after it
+    bus, arm, clock = make_failing(until=1.8, t0=2.0)
+    assert arm.close() == "disabled"
+    assert bus.raised == 1
+    assert 2.5 <= bus.disabled_at <= 2.5 + 3 * DT
+
+
+def test_a_transient_read_error_restarts_the_stillness_count():
+    class FailingReadBus(SinkingBus):
+        fired = False
+
+        def poll(self):
+            if not self.fired and self.clock() >= 2.0:
+                self.fired = True
+                raise OSError("socketcan read failed")
+            super().poll()
+
+    clock = FakeClock()
+    bus = FailingReadBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=1.8)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=True)
+    assert arm.close() == "disabled"
+    assert bus.fired and 2.5 <= bus.disabled_at <= 2.5 + 3 * DT
+
+
+def test_a_persistent_bus_error_leaves_the_motors_damping_after_8_s(capsys):
+    bus, arm, clock = make_failing(until=1e9, n=None)
+    assert arm.close() == "damp_failed"
+    assert 8.0 <= clock() <= 8.0 + 2 * DT
+    assert bus.disabled_at is None and bus.disable_calls == 0 and bus.enabled is True
+    err = capsys.readouterr().err
+    assert err.count("bus error while damping on exit") == 1
+
+
+def test_damp_failed_sends_the_damp_frame_once_more(capsys):
+    # the bus failed from the start to the very end; it works again when close() gives up: the damp frame goes
+    # out once more, to every motor
+    bus, arm, clock = make_failing(until=1e9, n=None, t0=0.0)
+    real_exit_damp = arm.exit_damp
+
+    def exit_damp(*a, **k):
+        ok = real_exit_damp(*a, **k)
+        bus.n = 0  # the bus is back
+        return ok
+
+    arm.exit_damp = exit_damp
+    n = len(bus.commands)
+    assert arm.close() == "damp_failed"
+    assert [c[0] for c in bus.commands[n:]] == list(HW.joints) and all(c[3] == 0.0 for c in bus.commands[n:])
+    assert bus.disable_calls == 0
+
+
+def test_an_unexpected_error_in_exit_damp_leaves_damping(capsys):
+    bus, arm, clock = make_sinking(until=1e9)
+
+    def broken(*a, **k):
+        raise RuntimeError("bug")
+
+    arm.exit_damp = broken
+    n = len(bus.commands)
+    assert arm.close() == "damp_failed"
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert all(c[3] == 0.0 for c in bus.commands[n:]) and all(bus.last_kp(j) == 0.0 for j in HW.joints)
+    assert "bug" in capsys.readouterr().err
+
+
+class BrokenStderr:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def write(self, *a):
+        raise self.exc
+
+    def flush(self):
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [BrokenPipeError(32, "Broken pipe"), ValueError("I/O operation on closed file")])
+@pytest.mark.parametrize("case", ["sinking", "bus_error", "dead_bus"])
+def test_a_broken_stderr_does_not_decide_what_the_motors_get(monkeypatch, exc, case):
+    # after `dora run` died, the node's stderr may be a broken pipe: the warnings must not raise
+    if case == "sinking":
+        bus, arm, clock = make_sinking(until=1e9)
+        expected = "damping"
+    elif case == "bus_error":
+        bus, arm, clock = make_failing(until=1e9)
+        expected = "damp_failed"
+    else:
+        bus, arm, clock = make(bus=DeadBus(HW, start_joints=START))
+        bus.enable_all()
+        arm.enabled = arm.enable_attempted = True
+        expected = "damp_failed"
+    import sys
+    monkeypatch.setattr(sys, "stderr", BrokenStderr(exc))
+    assert arm.close() == expected
+    assert bus.disable_calls == 0 and bus.enabled is True
 
 
 class NoDisableBus(FakeBus):

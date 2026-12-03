@@ -364,3 +364,48 @@ def test_exit_left_damping_says_so(monkeypatch, capsys):
     assert "motors disabled" not in captured.out
     assert "motors left damping (kp 0), not disabled" in captured.err
     assert arm.bus.enabled is True  # left on, damping
+
+
+def test_exit_damping_failed_says_so_and_never_disables(monkeypatch, capsys):
+    from b601_rs_node.controller import ArmController
+
+    def failed(self, *a, **k):
+        self.exit_error = OSError(105, "No buffer space available")
+        return False
+
+    monkeypatch.setattr(ArmController, "exit_damp", failed)
+    node, arm = run_node(monkeypatch, [tick()])
+    captured = capsys.readouterr()
+    assert "motors disabled" not in captured.out
+    assert ("WARNING: damping on exit failed (bus error): motors not disabled, left on the last frame that reached "
+            "them — support the arm and cut the 48 V once it rests") in captured.err
+    assert arm.bus.enabled is True and arm.bus.disable_calls == 0
+
+
+@pytest.mark.parametrize("outcome", ["damping", "disabled"])
+def test_exit_lines_on_a_broken_stdout_and_stderr_do_not_raise(monkeypatch, outcome):
+    # `dora run` died: the node's pipes are gone; the exit lines are dropped, close() decided the motors already
+    import sys
+
+    from b601_rs_node.controller import ArmController
+
+    class Broken:
+        def write(self, *a):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(ArmController, "exit_damp", lambda self, *a, **k: outcome == "disabled")
+    import b601_rs_node.node as node_mod
+
+    real_close = node_mod.ContractPorts.close
+
+    def close_then_break(self):
+        real_close(self)
+        monkeypatch.setattr(sys, "stdout", Broken())
+        monkeypatch.setattr(sys, "stderr", Broken())
+
+    monkeypatch.setattr(node_mod.ContractPorts, "close", close_then_break)
+    node, arm = run_node(monkeypatch, [tick()])
+    assert arm.bus.enabled is (outcome == "damping")
