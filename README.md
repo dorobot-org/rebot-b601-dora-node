@@ -12,10 +12,17 @@ URDF, and dataflows that run dora-moveit's own nodes against each of them. dora-
 | Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py) |
 | Dataflows | [`dataflows/`](dataflows/): `b601_rs_sim.yml` (MuJoCo), `b601_rs_fake.yml` (the node on an ideal fake arm), `b601_rs_real.yml` (the real arm) |
 
-**Status: bring-up.** Simulation and fake-arm runs pass. Step P1 passed (motors off): every motor answers, and
-the motor -> joint mapping is the vendor's (motor position == URDF joint angle; directions +1, offsets 0),
-checked by posing the arm by hand and comparing it with the model rendered at the angles read. The node has not
-powered the motors yet (P2 onwards).
+**Status: runs on the real arm (2026-12-02).** dora-moveit's own nodes drive the B601-RS through this package,
+with dora-moveit unchanged. Bring-up P1-P4 below all ran:
+
+| Step | Result |
+|---|---|
+| P1 read, motors off | all six answer; motor -> joint mapping = the vendor's (directions +1, offsets 0), checked by picture |
+| P2 hold | at rest: error 0.0088 rad; lifted (shoulder 0.72, elbow 0.61): 0.021 rad; damped estop sinks ~0.1 rad/s |
+| P3 small moves (APP_SCALE 0.1) | 5/5 within 0.02 rad (worst 0.016) |
+| P4 full moves (APP_SCALE 1.0) | all five executed, no fault or estop, 35 C max; arrival within **0.04 rad**, lag in the direction of travel (0.02 not met: base and wrist roll at kp 50 stop 0.03-0.04 short; static friction) |
+
+Precision tuning (gains, friction compensation) is open; the P4 dataflow accepts 0.04 rad.
 
 ## Setup
 

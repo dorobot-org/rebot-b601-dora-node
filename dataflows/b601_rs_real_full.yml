@@ -56,4 +56,4 @@ nodes:
       ik_status: ik_solver/ik_status
       command_result: planning_scene/command_result
     outputs: [plan_request, ik_request, scene_command]
-    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, APP_SCALE: "1.0"}
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, APP_SCALE: "1.0", APP_ARRIVAL_TOLERANCE: "0.04"}

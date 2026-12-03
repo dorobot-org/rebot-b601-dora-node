@@ -4,6 +4,14 @@ package: rebot-b601-rs-dora-node
 requires:
   arm_description: ">=1.0,<2"     # arms/b601_rs.arm.yaml uses the optional joint axis (in 1.0)
   port_types: ">=1.0,<2"          # joint_positions/v1, joint_commands/v1
-verified: []
+verified:
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: b9c6c36}   # branch docs/hardware-decoupling (not yet pushed)
+    package_commit: 683183c
+    date: 2026-12-02
+    levels: >-
+      simulation and fake arm: joint moves 5/5 within 0.02 rad; real B601-RS: P1 read (mapping checked by
+      picture), P2 hold at rest and lifted, P3 small moves 5/5 within 0.02 rad, P4 full moves: all executed,
+      no fault or estop, arrival within 0.04 rad (lag in the direction of travel; 0.02 not met)
+    report: README.md#bring-up-on-the-real-arm
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
