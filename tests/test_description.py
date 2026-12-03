@@ -22,6 +22,8 @@ def test_description_loads():
 def test_package_manifest_loads():
     pkg = load_package(ARM.parents[1])
     assert pkg.name == "rebot-b601-rs-dora-node" and pkg.arm("b601_rs").name == "b601_rs"
+    assert pkg.requires == {"arm_description": ">=1.0,<2", "port_types": ">=2.0,<3",
+                            "arm_controller_contract": ">=1.0,<2"}
 
 
 @needs_vendor

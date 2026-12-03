@@ -1,28 +1,36 @@
-"""dora node: the B601-RS as dora-moveit's robot (in place of mujoco_sim).
+"""dora node: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.0
+(docs/ARM_CONTROLLER_CONTRACT.md in dora-moveit). It sits behind dora-moveit's safety gate ``arm_gate``.
 
-INTERIM (contract v1, Task 2 of the migration): the ports below are still the old ones; behind them the arm is
-driven by the contract adapter (``b601_rs_node.adapter``) through ``LegacyPorts``. Task 3 replaces these ports with
-the contract's (tick, joint_setpoint, stop, estop, release -> arm_joint_state, arm_status).
+Inputs:  tick (dora timer, the control cycle: 20 ms), joint_setpoint, stop, estop, release (contract messages from
+         arm_gate)
+Outputs: arm_joint_state (each control cycle: the measured positions by chain and joint name, velocity null: the
+         motors' reported velocity is wrong in scale and sign), arm_status (at once when it changes, otherwise
+         every STATUS_PERIOD_S)
 
-Inputs:  tick (dora timer, the control rate), joint_commands (float32[6], rad, from the trajectory executor),
-         estop (any value: latch), release (any value: clear the latch, hold where the arm is)
-Outputs: joint_positions, joint_velocities (float32[6], the arm's joints only, in description order),
-         arm_status (uint8[] JSON {enabled, estop, fault, max_temp_c}, when it changes)
+What the arm does is decided by dora-moveit's ``SetpointAdapterCore`` and carried out by ``B601Adapter`` (see
+``b601_rs_node.adapter``). Inputs that cannot be decoded never stop the node: a bad ``joint_setpoint`` is refused
+(``setpoint_refused:format`` or ``:not_finite``), a bad ``stop`` stops (id ``malformed_stop``), a bad ``estop`` is an
+estop (``malformed_estop``), a bad ``release`` is ignored with a message. The end of ``joint_setpoint`` or
+``estop`` (``INPUT_CLOSED``, or the upstream node failed) is a stop with id ``upstream_lost:<port>``.
+
+On dora's STOP the node damps the arm until still (at most 8 s), then disables the motors. dora 1.1 sends SIGTERM
+10 s after its STOP and SIGKILL 5 s later; a second Ctrl-C on ``dora run`` kills the node at once.
 
 Environment:
-  B601_ENABLE      "1" to power the motors; anything else reads only (default: read only)
-  B601_BUS         "motorbridge" (default) or "fake" (an ideal arm, no hardware)
-  B601_HW_CONFIG   hardware config (default: config/b601_rs.hw.yaml in this repository)
-  B601_GRAVITY     "0" to send no gravity feedforward (default: feedforward from arms/b601_rs.dynamics.xml)
+  B601_ENABLE       "1" to power the motors; anything else reads only (default: read only)
+  B601_BUS          "motorbridge" (default) or "fake" (an ideal arm, no hardware)
+  B601_HW_CONFIG    hardware config (default: config/b601_rs.hw.yaml in this repository)
+  B601_GRAVITY      "0" to send no gravity feedforward (default: feedforward from arms/b601_rs.dynamics.xml)
   ROBOT_DESCRIPTION arm description (default: arms/b601_rs.arm.yaml in this repository)
+  ARM_TRUTH_LOG     optional: the measured positions of every control cycle, for dora-moveit's L1 checks
 """
 
-import json
+import dataclasses
+import math
 import os
 import time
 from pathlib import Path
-
-import numpy as np
+from typing import Callable, Optional
 
 from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
@@ -30,13 +38,20 @@ from b601_rs_node.controller import ArmController
 from b601_rs_node.hwconfig import load_hw_config
 
 REPO = Path(__file__).resolve().parents[1]
+STATUS_PERIOD_S = 0.1  # unchanged arm_status is re-sent this often: the contract's longest gap is 0.2 s
 
 
-def build_controller(env=os.environ):
-    from dora_moveit.description.arm import load_arm_description
+def load_description(env=os.environ):
+    from dora_moveit.description import arm
 
+    return arm.load_arm_description(Path(env.get("ROBOT_DESCRIPTION", REPO / "arms" / "b601_rs.arm.yaml")))
+
+
+def build_controller(env=os.environ, desc=None):
+    """The hardware layer for ``env`` (bus, power, gravity), with the joint limits of ``desc`` (default: loaded
+    from ``ROBOT_DESCRIPTION``). Returns ``(arm, enable)``."""
     hw = load_hw_config(Path(env.get("B601_HW_CONFIG", REPO / "config" / "b601_rs.hw.yaml")))
-    desc = load_arm_description(Path(env.get("ROBOT_DESCRIPTION", REPO / "arms" / "b601_rs.arm.yaml")))
+    desc = desc if desc is not None else load_description(env)
     joints = desc.chains[0].joints
     if tuple(j.name for j in joints) != hw.joints:
         raise RuntimeError(f"description joints {[j.name for j in joints]} != hardware joints {list(hw.joints)}")
@@ -54,47 +69,92 @@ def build_controller(env=os.environ):
     return arm, env.get("B601_ENABLE") == "1"
 
 
-class LegacyPorts:
-    """The node's old ports on the contract adapter (until Task 3): ``joint_commands`` (positions in description
-    order) become setpoints with the longest lifetime the contract allows; ``tick`` returns None between control
-    cycles, else (positions, velocities as the motors report them, the old status dict)."""
+class ContractPorts:
+    """The contract's ports on a ``B601Adapter``: one dora event at a time, outputs through ``send_output``."""
 
-    def __init__(self, arm, enable: bool, env=os.environ):
-        from dora_moveit.controller.messages import SETPOINT_EXPIRY_MAX_S
-        from dora_moveit.description.arm import load_arm_description
+    def __init__(self, adapter: B601Adapter, send_output: Callable, truth, clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time):
+        self.adapter, self.send_output, self.truth = adapter, send_output, truth
+        self.clock, self.wall = clock, wall
+        self.last_status = None  # the last status sent, stamp 0
+        self.last_status_t = -math.inf
+        self._last_log = None
 
-        desc = load_arm_description(Path(env.get("ROBOT_DESCRIPTION", REPO / "arms" / "b601_rs.arm.yaml")))
-        self.chain = desc.chains[0].name
-        self.adapter = B601Adapter(arm, make_core(desc), self.chain, enable)
-        self.names = self.adapter.names
-        self.expires_in = SETPOINT_EXPIRY_MAX_S
-        self.seq = 0
+    def handle(self, event: dict) -> bool:
+        """One dora event; ``False`` when the node should end (dora's STOP)."""
+        from dora_moveit.controller.messages import ContractError, decode_estop, decode_request, decode_setpoint
 
-    def joint_commands(self, values, now: float) -> None:
-        from dora_moveit.controller.messages import ChainTarget, Setpoint
+        ad, now, kind = self.adapter, self.clock(), event["type"]
+        if kind == "STOP":
+            return False
+        if kind == "INPUT":
+            port, value = event["id"], event.get("value")
+            if port == "tick":
+                self.on_tick(now)
+            elif port == "joint_setpoint":
+                try:
+                    sp = decode_setpoint(value)
+                except Exception as exc:  # noqa: BLE001 - whatever arrives, the node refuses it and goes on
+                    ad.refuse("not_finite" if isinstance(exc, ContractError) and "finite" in str(exc) else "format",
+                              now)
+                else:
+                    ad.on_setpoint(sp, now)
+            elif port == "stop":
+                try:
+                    id = decode_request(value)
+                except Exception:  # noqa: BLE001 - a bad stop still stops
+                    id = "malformed_stop"
+                ad.on_stop(id, now)
+            elif port == "estop":
+                ad.on_estop(decode_estop(value), now)  # never raises: unreadable is "malformed_estop"
+            elif port == "release":
+                try:
+                    id = decode_request(value)
+                except Exception as exc:  # noqa: BLE001 - a bad release releases nothing
+                    print(f"[b601_rs] release ignored: {exc}", flush=True)
+                else:
+                    ad.on_release(id, now)
+        elif kind == "INPUT_CLOSED":
+            ad.on_upstream_lost(event["id"], now)
+        elif kind == "NODE_FAILED":
+            for port in event.get("affected_input_ids") or []:
+                ad.on_upstream_lost(port, now)
+        self.send_status(now)
+        return True
 
-        self.seq += 1
-        q = tuple(float(x) for x in np.asarray(values, dtype=float).reshape(-1))
-        self.adapter.on_setpoint(Setpoint(self.seq, self.expires_in, {self.chain: ChainTarget(self.names, q)}), now)
+    def on_tick(self, now: float) -> None:
+        from dora_moveit.controller.messages import encode
 
-    def estop(self, now: float) -> None:
-        self.adapter.on_estop("estop input", now)
-
-    def release(self, now: float) -> None:
-        self.adapter.on_release(f"release-{now:.3f}", now)
-
-    def status(self, now: float) -> dict:
-        s = self.adapter.status(now)
-        return {"enabled": s.enabled, "estop": s.estop is not None, "fault": s.fault,
-                "max_temp_c": self.adapter.max_temp_c}
-
-    def tick(self, now: float):
         out = self.adapter.tick(now)
-        if out is None:
-            return None
-        js, _ = out
-        q = np.array(js.chains[self.chain].position)
-        return q, self.adapter.arm.qd.copy(), self.status(now)
+        if out is None:  # between control cycles
+            return
+        state, _ = out
+        self.truth.write(state.stamp, {c: s.position for c, s in state.chains.items()})
+        self.send_output("arm_joint_state", encode(state))
+
+    def send_status(self, now: float) -> None:
+        from dora_moveit.controller.messages import encode
+
+        s = self.adapter.status(now)
+        key = dataclasses.replace(s, stamp=0.0)
+        if key != self.last_status or now - self.last_status_t >= STATUS_PERIOD_S - 1e-9:
+            self.send_output("arm_status", encode(s))
+            if key != self.last_status:
+                self._log(s)
+            self.last_status, self.last_status_t = key, now
+
+    def _log(self, s) -> None:
+        temp = self.adapter.max_temp_c
+        line = (f"enabled={s.enabled} estop={s.estop and (s.estop.reason, s.estop.state)} "
+                f"stop={s.stop and (s.stop.id, s.stop.state)} release={s.release and (s.release.id, s.release.state)} "
+                f"fault={s.fault}")
+        if line != self._last_log:
+            detail = self.adapter.arm.fault_detail if s.fault and s.estop else None
+            print(f"[b601_rs] {line} max_temp_c={temp}" + (f" ({detail})" if detail else ""), flush=True)
+            self._last_log = line
+
+    def close(self) -> None:
+        self.truth.close()
 
 
 def _dora_node():  # pragma: no cover - needs the dora runtime
@@ -103,46 +163,30 @@ def _dora_node():  # pragma: no cover - needs the dora runtime
     return Node()
 
 
-def main(node_factory=_dora_node):
+def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=time.time):
     """Everything that can fail is built before the motors are switched on, and from the switch-on on, close()
     (damp until still, then disable) always runs."""
-    import pyarrow as pa
+    from dora_moveit.controller.truth import TruthLog
 
-    arm, enable = build_controller()
+    desc = load_description(env)
+    arm, enable = build_controller(env, desc)
+    ports: Optional[ContractPorts] = None
     try:
-        ports = LegacyPorts(arm, enable)
+        chain = desc.chains[0].name
+        adapter = B601Adapter(arm, make_core(desc), chain, enable, wall=wall)
+        truth = TruthLog(Path(env["ARM_TRUTH_LOG"]) if env.get("ARM_TRUTH_LOG") else None)
         node = node_factory()
+        ports = ContractPorts(adapter, node.send_output, truth, clock, wall)
         arm.start(enable=enable)
-        print(f"[b601_rs] started, motors {'ENABLED (holding)' if enable else 'NOT enabled (read only)'}",
-              flush=True)
-        last_status = None
-        for event in node:  # pragma: no cover - needs the dora runtime
-            if event["type"] == "STOP":
+        print(f"[b601_rs] arm controller contract 1.0, setpoint mode: {desc.name} chain {chain!r}, motors "
+              f"{'ENABLED (holding)' if enable else 'NOT enabled (read only)'}", flush=True)
+        for event in node:
+            if not ports.handle(event):
                 break
-            if event["type"] != "INPUT":
-                continue
-            eid, now = event["id"], time.monotonic()
-            if eid == "joint_commands":
-                ports.joint_commands(event["value"].to_numpy(), now)
-            elif eid == "estop":
-                ports.estop(now)
-            elif eid == "release":
-                ports.release(now)
-            elif eid == "tick":
-                out = ports.tick(now)
-                if out is not None:
-                    q, qd, _ = out
-                    node.send_output("joint_positions", pa.array(q.astype(np.float32)))
-                    node.send_output("joint_velocities", pa.array(qd.astype(np.float32)))
-            status = ports.status(now)
-            # report on any change of enabled / estop / fault, and on 5 C steps of the temperature
-            key = {**status, "max_temp_c": None if status["max_temp_c"] is None else int(status["max_temp_c"] // 5)}
-            if key != last_status:
-                print(f"[b601_rs] {status}", flush=True)
-                node.send_output("arm_status", pa.array(list(json.dumps(status).encode()), type=pa.uint8()))
-                last_status = key
     finally:
-        arm.close()  # damps until still (at most 8 s), then disables; only disables if never enabled
+        arm.close()  # if the motors were enabled: damp until still (at most 8 s), then disable; else only disable
+        if ports is not None:
+            ports.close()
         print("[b601_rs] motors disabled", flush=True)
 
 

@@ -12,7 +12,8 @@ status cadence, truth log) is the node's.
   configured and gravity feedforward (B1: the fastest stop for a lifted arm; damping would let it sink to its hard
   stops); a latch caused by a hardware fault (``link_lost``, ``over_temperature:<joint>``,
   ``tracking_error:<joint>``) damps instead (kp 0), because the measurement or the control is not to be trusted,
-  until ``release``. A release while the fault is still there latches again on the next cycle.
+  until ``release``. A release while the last read still reported the fault latches again at once, inside
+  ``on_release`` (the status then shows the release ``done`` and the estop still set: never the estop cleared).
 - The first setpoint after start, and after a release that cleared a latch, must be within
   ``FIRST_SETPOINT_TOLERANCE`` of the measured position on every joint, else it is refused
   (``setpoint_refused:far_from_measured``) and the arm keeps holding; later setpoints are not checked this way.
@@ -67,6 +68,7 @@ class B601Adapter:
         self.gate = (1.0 - CYCLE_SLACK) * self.period  # a 20 ms tick 0-3 ms late is still every cycle
         self._last_cycle: Optional[float] = None
         self._hw_fault = False  # the current latch came from (or met) a hardware fault: damp
+        self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
         self._first = True  # the next followed setpoint is the first since start or release
 
     # ------------------------------------------------------------ contract inputs
@@ -100,9 +102,13 @@ class B601Adapter:
     def on_release(self, id: str, now: float) -> None:
         was_latched = self.core.latched
         self.core.on_release(id, now)
-        if was_latched and not self.core.latched:
-            self._hw_fault = False
-            self._first = True
+        if not (was_latched and not self.core.latched):
+            return
+        self._first = True
+        if self._read_fault is not None:  # the fault is still there: latch again before anyone sees it released
+            self.core.on_fault(self._read_fault, latch=True, now=now)
+            return
+        self._hw_fault = False
 
     def on_upstream_lost(self, port: str, now: float) -> None:
         self.core.on_upstream_lost(port, now)
@@ -115,7 +121,7 @@ class B601Adapter:
         if self._last_cycle is not None and now - self._last_cycle < self.gate:
             return None
         self._last_cycle = now
-        fault = self.arm.read(now)
+        fault = self._read_fault = self.arm.read(now)
         q = self.arm.q.copy()
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:

@@ -340,6 +340,53 @@ def test_release_while_link_down_relatches():
     assert all(c[3] == 0.0 for c in bus.commands[n:])  # never a hold frame in between
 
 
+@pytest.mark.parametrize("fault", ["link_lost", "over_temperature:joint3"])
+def test_release_while_fault_present_is_atomic(fault):
+    # a release with the hardware fault still there latches again at once, inside on_release: no status with the
+    # estop cleared and the release done is ever there to be published (the node sends status after each event)
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    if fault == "link_lost":
+        bus.freeze("joint4")
+    else:
+        bus.temps["joint3"] = 71.0
+    js, status = cycles(ad, clock, PERIOD * (HW.stale_feedback_ticks + 1))
+    assert status.estop is not None and status.fault == fault
+    n = len(bus.commands)
+    ad.on_release("r1", clock())
+    status = ad.status(clock())  # what the node would send right after the release event, before any tick
+    assert (status.release.id, status.release.state) == ("r1", "done")
+    assert status.estop is not None and status.estop.reason == fault and status.fault == fault
+    js, status = ad.tick(clock())
+    assert status.estop is not None and status.fault == fault
+    assert all(c[3] == 0.0 for c in bus.commands[n:])  # still damped, never a hold frame
+    # the fault cleared: the next release really releases and the arm holds where it is
+    bus.frozen.clear()
+    bus.temps["joint3"] = 40.0
+    clock.sleep(PERIOD)
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.on_release("r2", clock())
+    status = ad.status(clock())
+    assert status.estop is None and status.fault is None and status.release.id == "r2"
+    ad.tick(clock())
+    assert bus.last_kp("joint1") > 0.0
+
+
+def test_hard_stop_start_first_setpoint_at_limit_is_followed():
+    # the real arm rests on its hard stops (joints 2 and 3 read -0.022, lower limit 0); the executor clamps its
+    # start into the limits, so its first setpoint has 0.0 there: within 0.05 rad, inside the limits -> followed
+    start = (0.0, -0.022, -0.022, 0.0, 0.0, 0.0)
+    bus, arm, ad, clock = make(start=start)
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    first = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    js, status = cycles(ad, clock, 0.5, setpoint=first)
+    assert status.fault is None and status.estop is None
+    assert last_cmd(bus)[1:3] == pytest.approx([0.0, 0.0], abs=1e-6)
+    assert all(c[3] > 0.0 for c in bus.commands[-6:])
+
+
 def test_over_temperature_fault():
     bus, arm, ad, clock = make()
     cycles(ad, clock, 0.1, setpoint=START)

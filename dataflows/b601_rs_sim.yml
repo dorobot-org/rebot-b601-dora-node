@@ -1,18 +1,36 @@
-# B601-RS in MuJoCo: dora-moveit's own nodes drive build/b601_rs.xml (python tools/build_sim.py <vendor urdf>).
+# B601-RS in MuJoCo: dora-mujoco in contract mode drives build/b601_rs.xml (python tools/build_sim.py <vendor urdf>).
+# Wiring (dora-moveit arm controller contract v1): trajectory_executor/setpoint_out -> arm_gate -> arm/joint_setpoint
+# (and stop, estop, release); the arm's arm_joint_state and arm_status feed the core. APP_PROBE=1 on the app adds the
+# stop / estop / release probe (apps/joint_moves.py).
 # Run from this directory:  dora run b601_rs_sim.yml   (MUJOCO_HEADLESS=1 for no viewer)
 nodes:
   - id: arm
     path: ../nodes/mujoco_sim.py
     inputs:
-      tick: dora/timer/millis/10
-      control_input: trajectory_executor/joint_commands
-    outputs: [joint_positions, joint_velocities]
-    env: {MODEL_NAME: ../build/b601_rs.xml}
+      tick: dora/timer/millis/20
+      joint_setpoint: arm_gate/joint_setpoint
+      stop: arm_gate/stop
+      estop: arm_gate/estop
+      release: arm_gate/release
+    outputs: [joint_positions, joint_velocities, arm_joint_state, arm_status]
+    env: {MODEL_NAME: ../build/b601_rs.xml, ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, SIM_INITIAL_POSE: home}
+
+  - id: arm_gate                  # dora-moveit's safety gate: the only path to the arm
+    path: ../nodes/arm_gate.py
+    inputs:
+      setpoint_in: trajectory_executor/setpoint_out
+      stop_request: app/stop_request
+      estop_request: app/estop_request
+      release_request: app/release_request
+      arm_status: arm/arm_status
+      tick: dora/timer/millis/50
+    outputs: [joint_setpoint, stop, estop, release, halt, gate_status]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, ARM_GATE_MODE: local}
 
   - id: planning_scene
     path: ../nodes/planning_scene.py
     inputs:
-      robot_state: arm/joint_positions
+      robot_state: arm/arm_joint_state
       scene_command: app/scene_command
       tick: dora/timer/millis/1000
     outputs: [scene_update, command_result]
@@ -29,7 +47,7 @@ nodes:
   - id: ik_solver
     path: ../nodes/ik_solver.py
     inputs:
-      joint_state: arm/joint_positions
+      joint_state: arm/arm_joint_state
       ik_request: app/ik_request
     outputs: [ik_solution, ik_status]
     env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}
@@ -38,20 +56,23 @@ nodes:
     path: ../nodes/trajectory_executor.py
     inputs:
       trajectory: planner/trajectory
-      joint_positions: arm/joint_positions
+      arm_joint_state: arm/arm_joint_state
+      arm_status: arm/arm_status
+      halt: arm_gate/halt
       tick: dora/timer/millis/20
-    outputs: [joint_commands, execution_status]
-    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml}
+    outputs: [setpoint_out, execution_status]
+    env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, ARM_CONTROLLER_MODE: setpoint}
 
   - id: app
     path: ../apps/joint_moves.py
     inputs:
-      joint_positions: arm/joint_positions
+      arm_joint_state: arm/arm_joint_state
+      gate_status: arm_gate/gate_status
       plan_status: planner/plan_status
       trajectory: planner/trajectory
       execution_status: trajectory_executor/execution_status
       ik_solution: ik_solver/ik_solution
       ik_status: ik_solver/ik_status
       command_result: planning_scene/command_result
-    outputs: [plan_request, ik_request, scene_command]
+    outputs: [plan_request, ik_request, scene_command, stop_request, estop_request, release_request]
     env: {ROBOT_DESCRIPTION: ../arms/b601_rs.arm.yaml, APP_SCALE: "1.0"}

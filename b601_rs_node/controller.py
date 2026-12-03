@@ -144,14 +144,25 @@ class ArmController:
             self.enabled = False
 
     def exit_damp(self, max_s: float = 8.0, still_eps: float = 0.005, still_s: float = 0.5) -> None:
-        """Damp (kp 0) until every joint moved less than ``still_eps`` within ``still_s``, at most ``max_s``."""
+        """Damp (kp 0) until every joint moved less than ``still_eps`` within ``still_s``, at most ``max_s``.
+
+        While ``read`` reports ``link_lost`` the reading is frozen (no fresh feedback) and says nothing about
+        motion: stillness is not judged and the samples so far are dropped, so without feedback the arm is damped
+        for the full ``max_s``; once the feedback is back, ``still_s`` of fresh samples are needed again."""
         t0 = self.clock()
         history = deque([(t0, self.q.copy())])
         while True:
             self.drive("damp", None, self.clock())
             self.sleep(self.period)
             now = self.clock()
-            self.read(now)  # faults do not matter here: damping is all that is left to do
+            fault = self.read(now)  # other faults do not matter here: damping is all that is left to do
+            if fault == "link_lost":
+                history.clear()
+                if now - t0 >= max_s:
+                    print(f"[b601_rs] WARNING: no feedback for the {max_s} s of damping on exit; disabling",
+                          file=sys.stderr, flush=True)
+                    return
+                continue
             history.append((now, self.q.copy()))
             while len(history) > 1 and history[1][0] <= now - still_s:
                 history.popleft()

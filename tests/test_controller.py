@@ -313,6 +313,54 @@ def test_exit_disables_after_8_s_if_never_still():
     assert bus.enabled is False
 
 
+class FrozenReadingBus(SinkingBus):
+    """The sinking arm, but a frozen joint keeps reporting its last fresh reading (no new feedback arrives) until
+    `back` s on the clock; from then on the feedback is fresh again."""
+
+    def __init__(self, *args, back=1e9, **kw):
+        super().__init__(*args, **kw)
+        self.back = back
+        self._seen = {}
+
+    def poll(self):
+        super().poll()
+        if self.clock() >= self.back:
+            self.frozen.clear()
+
+    def state(self, joint):
+        st = super().state(joint)
+        if joint not in self.frozen:
+            self._seen[joint] = st[0]
+            return st
+        return self._seen.get(joint, st[0]), 0.0, st[2], False
+
+
+def make_frozen(until, back=1e9):
+    clock = FakeClock()
+    bus = FrozenReadingBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=until, back=back)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=True)
+    for j in HW.joints:
+        bus.freeze(j)
+    return bus, arm, clock
+
+
+def test_exit_with_link_lost_damps_the_full_max_s():
+    # no fresh feedback: the reading is frozen and looks still while the arm may be sinking: damp for max_s
+    bus, arm, clock = make_frozen(until=1e9)
+    arm.close()
+    assert 8.0 <= bus.disabled_at <= 8.0 + 2 * DT
+    assert bus.motor_pos("joint2") < 1.0 - 0.7  # it kept sinking all along, unseen
+    assert bus.enabled is False
+
+
+def test_exit_judges_stillness_again_once_feedback_is_back():
+    # frozen until 3.0 s (the arm came to rest at 1.0 s, unseen); then 0.5 s of fresh, still samples
+    bus, arm, clock = make_frozen(until=1.0, back=3.0)
+    arm.close()
+    assert 3.5 - DT <= bus.disabled_at <= 3.5 + 3 * DT
+
+
 def test_close_read_only_only_disables():
     bus, arm, clock = make()
     arm.start(enable=False)

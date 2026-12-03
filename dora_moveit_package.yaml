@@ -2,9 +2,11 @@
 manifest_version: "1.0"
 package: rebot-b601-rs-dora-node
 requires:
-  arm_description: ">=1.0,<2"     # arms/b601_rs.arm.yaml uses the optional joint axis (in 1.0)
-  port_types: ">=1.0,<2"          # joint_positions/v1, joint_commands/v1
+  arm_description: ">=1.0,<2"          # arms/b601_rs.arm.yaml uses the optional joint axis (in 1.0)
+  port_types: ">=2.0,<3"               # 2.0: the arm controller contract ports (arm_joint_state, joint_setpoint, ...)
+  arm_controller_contract: ">=1.0,<2"  # nodes/b601_rs.py is a setpoint-mode adapter behind dora-moveit's arm_gate
 verified:
+  # the record below is from the old ports (joint_commands / joint_positions, before contract v1)
   - core: {repo: https://github.com/dora-rs/dora-moveit, commit: b9c6c36}   # branch docs/hardware-decoupling (not yet pushed)
     package_commit: 683183c
     date: 2026-12-02
@@ -13,5 +15,6 @@ verified:
       picture), P2 hold at rest and lifted, P3 small moves 5/5 within 0.02 rad, P4 full moves: all executed,
       no fault or estop, arrival within 0.04 rad (lag in the direction of travel; 0.02 not met)
     report: README.md#bring-up-on-the-real-arm
+  - contract v1: pending   # simulation, fake arm, L1 and the real arm on the contract ports are not yet recorded
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
