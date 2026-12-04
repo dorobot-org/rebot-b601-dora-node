@@ -28,7 +28,8 @@ dora-moveit itself is not changed.
 - Manifest 1.1 (2026-12-04, dora-moveit `95d2aab`, in master since PR #9 `c3190f6`): the flows are rendered from the manifest (the hand-written ones
   they replace are compared in [`docs/render-comparison.md`](docs/render-comparison.md)); dora-moveit's
   `run.py check` reaches **L2** (L0 static, L1 on the fake arm, L2 end to end in MuJoCo; see
-  [Conformance check](#conformance-check-l0-l2-manifest-11)). The migration ran nothing on the real arm.
+  [Conformance check](#conformance-check-l0-l2-manifest-11)). On the real arm the rendered flows passed a smoke
+  run: read, small moves, full moves 5/5 and the stop / estop / release probe ([results](#rendered-flows-on-the-real-arm-2026-12-04)).
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -594,6 +595,25 @@ row says otherwise; no `WARNING` line and no traceback in any of them.
 | **P7 full L1** | `99e470e` | **L1 PASS (overridden: arrival_tolerance=0.04)**, 15 checks: A1 0.0008; state p95 20.6 ms; status 112 ms; A3 0.0148; A4 0.159 then 0.0276, at rest +0.43 s; A5 holds 0.0004; A6 latched 0.0008, release held still; A7 refused; A8 at rest +0.30 s. Exits lowered in 1.0-4.0 s, closest to a block limit 0.027 of 0.08 rad |
 | P8 moves | `99e470e` | PASS: `done: 5/5 reached`, worst 0.0104 rad (P4, before the contract: 0.026-0.040); 29 C; Ctrl-C once: `motors disabled` |
 | P8 probe | `99e470e` | PASS: 5/5 (worst 0.0100); `probe: PASS` (stop True; go while estopped False, moved 0.0023; release True; go after release True); `back home True`; 32 C. The exit got a **second Ctrl-C 0.17 s after the first**: dora killed the node before `motors disabled` (motors left in their last frame, the arm at home on its stops); the 48 V was cut by hand |
+
+#### Rendered flows on the real arm (2026-12-04)
+
+The flows rendered from manifest 1.1 (dora-moveit `c3190f6`, master after PR #9; this package `5ddcf0c`, node
+code unchanged since `99e470e`), run with `dora run <flow>.gen.yml` as in [Running](#running), dora 1.1.0. Each
+step had its own go.
+
+| Step | Flow (render id) | Result |
+|---|---|---|
+| Read | `b601_rs_read` (`50cd800b86c33075`) | PASS: six joints, rest j2 -0.0211 / j3 -0.0008, `enabled=False`, no fault, 24 C; `read only: the motors were never enabled` |
+| Small moves | `b601_rs_real` (`15c4f1b2b555ec4e`, `APP_SCALE` 0.1) | PASS: `done: 5/5 reached`, worst 0.0135 rad, no fault or estop. The exit did not lower: a second SIGINT 0.21 s after the first made dora kill the node before it lowered and disabled (the arm held at home; the 48 V was cut). See below |
+| Full moves + probe | `b601_rs_real_full` with `--set APP_PROBE=1` (`bc9320b21efabcbb`) | PASS: `done: 5/5 reached`, worst 0.0119 rad (P8: 0.0104); `probe: PASS` (stop True; go while estopped False, moved 0.0019 rad; release True; go after release True); `back home True`; one Ctrl-C: `motors disabled`, exit 0, 32 C. An earlier attempt was stopped by a Ctrl-C at the last home, before the probe: `probe: ABORTED (the gate is not latched)`, no release sent, `motors disabled` |
+
+**One Ctrl-C press can arrive as several SIGINTs.** The operator's terminal (a terminal emulator with tmux inside)
+sent three SIGINTs about 0.25 s apart for one press in a test, which matches the second Ctrl-C of P8 (+0.17 s) and
+of the small-move run (+0.21 s). dora exits at once on the second and kills the nodes, so the arm node never lowers
+and disables: support the arm and cut the 48 V, as for any second Ctrl-C. The full-move runs above started dora in
+its own session behind a small shell wrapper that forwards only the first SIGINT and ignores the rest; with it, one
+press ended both runs cleanly. Shipping such a wrapper with this package is an open item.
 
 dora drops at most a few `tick` inputs of `arm` while the node enables (start-up only) and `robot_state` inputs of
 `planning_scene` (it reads once a second): queue-size warnings in the log, not faults.
