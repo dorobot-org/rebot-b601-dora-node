@@ -62,11 +62,13 @@ env | grep -E '^(APP_|B601_|ARM_|EXEC_|ARRIVAL|SETPOINT|START_LIMIT|ROBOT_|IK_SO
 ```
 
 dora passes the shell's environment on to every node, so a variable left over from an earlier run (for example
-`B601_GRAVITY=0` or `B601_FAKE_START`) would change what the next flow does. Set such a variable only on the
-command line of the one run that needs it. The rendered flows write every variable the manifest and dora-moveit
-declare (`B601_BUS`, `B601_ENABLE`, `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`, the executor's tolerances
-and scales, ...) into the node's env, and those win over the shell's: change them with `--set` when rendering, not
-by exporting them.
+`B601_FAKE_START`, or `B601_GRAVITY=0` in a fake flow) would change what the next flow does. Set such a variable
+only on the command line of the one run that needs it. The rendered flows write every variable the manifest and
+dora-moveit declare (`B601_BUS`, `B601_ENABLE`, `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`, the executor's
+tolerances and scales, ...) into the node's env, and those win over the shell's: change them with `--set` when
+rendering, not by exporting them. The real and read flows also write `B601_HW_CONFIG` (`config/b601_rs.hw.yaml`)
+and `B601_GRAVITY` (`"1"`), the node's own defaults, so the shell cannot change the hardware config or turn the
+gravity feedforward off on the real arm.
 
 `tools/urdf_to_description.py` regenerates the arm description (`tests/test_description.py` fails when the
 committed one is out of date). Joint limits are the URDF's intersected with the vendor's software limits; the
@@ -216,8 +218,8 @@ Environment of the node:
 | `B601_ENABLE` | `"1"` powers the motors; anything else reads only (default) |
 | `B601_BUS` | `motorbridge` (default, the real arm) or `fake` (an ideal arm, no hardware) |
 | `B601_FAKE_START` | fake arm only (ignored with a warning otherwise): its start pose, 6 comma-separated angles in rad (default: `home`, all zeros), e.g. `0,-0.022,-0.022,0,0,0` |
-| `B601_HW_CONFIG` | hardware config (default `config/b601_rs.hw.yaml`) |
-| `B601_GRAVITY` | `"0"`: no gravity feedforward |
+| `B601_HW_CONFIG` | hardware config (default `config/b601_rs.hw.yaml`; the real and read flows write the default) |
+| `B601_GRAVITY` | `"0"`: no gravity feedforward (the real and read flows write `"1"`, the default) |
 | `ROBOT_DESCRIPTION` | arm description (default `arms/b601_rs.arm.yaml`) |
 | `ARM_TRUTH_LOG` | optional: the measured positions of every cycle, for dora-moveit's L1 checks |
 
@@ -333,14 +335,14 @@ runs, not a flow in general (`render.json` next to each `.gen.yml`).
 
   So under `run.py` one Ctrl-C at any moment, the post-scenario damping included, never cuts the exit damping
   short. Under plain `dora run` only the second Ctrl-C does.
-- **Clean shell.** dora passes the shell's environment to every node (see Setup): `APP_PROBE`, `B601_GRAVITY`,
-  `B601_HW_CONFIG`, `ARM_TRUTH_LOG`, `ARRIVAL_TOLERANCE`, `EXEC_VELOCITY_SCALE`, `SETPOINT_EXPIRY_S`,
-  `IK_SOLVER_TYPE`, ... left in the shell change what a real flow does (the check pattern covers every variable
-  this package and dora-moveit's nodes in these flows read, other than dora's own). Run
-  the check command of Setup before every real-arm step. The rendered `b601_rs_read` flow writes
-  `B601_ENABLE: "0"` itself (the manifest pins `B601_BUS` and `B601_ENABLE` on every B601 adapter), so an exported
-  `B601_ENABLE=1` cannot power the motors there; the variables the manifest does not declare (`B601_GRAVITY`,
-  `B601_HW_CONFIG`, `ARM_TRUTH_LOG`, ...) still pass from the shell.
+- **Clean shell.** dora passes the shell's environment to every node (see Setup): a variable left in the shell
+  that a flow does not write changes what it does (the check pattern covers every variable this package and
+  dora-moveit's nodes in these flows read, other than dora's own). Run the check command of Setup before every
+  real-arm step. The rendered flows write the ones the manifest and dora-moveit declare: `B601_BUS` and
+  `B601_ENABLE` on every B601 adapter (`b601_rs_read` writes `B601_ENABLE: "0"`, so an exported `B601_ENABLE=1`
+  cannot power the motors there), `B601_HW_CONFIG` and `B601_GRAVITY` on the real and read adapters, the app's
+  variables and the executor's tolerances and scales. Variables no flow writes (`ARM_TRUTH_LOG`,
+  `B601_FAKE_START`, ...) still pass from the shell.
 - **Arrival tolerance 0.04 rad on the real arm** (P4: base and wrist roll at kp 50 stop 0.03-0.04 short, static
   friction): the real flows set `ARRIVAL_TOLERANCE` and `APP_ARRIVAL_TOLERANCE` to 0.04, and L1 on the real arm
   runs with `--set arrival_tolerance=0.04`. The fake arm and the simulation use the contract's default 0.02.

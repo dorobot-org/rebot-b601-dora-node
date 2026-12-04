@@ -2,7 +2,9 @@
 -> arm (arm controller contract v1); nothing reaches the arm except through the gate, no old joint_commands /
 joint_positions ports, and every safety variable is written into the flow (the shell's cannot override it)."""
 
+import dataclasses
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -16,10 +18,14 @@ CORE = ("arm_gate", "planning_scene", "planner", "ik_solver", "trajectory_execut
 ARM_INPUTS = {"tick", "joint_setpoint", "stop", "estop", "release"}
 
 
-def load(name, tmp_path):
-    """The preset ``name`` rendered in memory (nothing is written): node id -> node."""
+def load(name, tmp_path, set=None):
+    """The preset ``name`` rendered in memory (nothing is written): node id -> node. ``set``: merged with the
+    preset's own ``set``, as ``render.py --flow NAME --set K=V`` does."""
     packages = [load_package(REPO)]
-    rendered = render_flow(packages, request_from_preset(packages, name), tmp_path / "ws", python=sys.executable)
+    req = request_from_preset(packages, name)
+    if set:
+        req = dataclasses.replace(req, set={**req.set, **set})
+    rendered = render_flow(packages, req, tmp_path / "ws", python=sys.executable)
     return {n["id"]: n for n in rendered.dataflow["nodes"]}
 
 
@@ -144,3 +150,59 @@ def test_bus_and_enable_are_pinned():
     for name, adapter in load_package(REPO).adapters.items():
         if name != "b601_rs_sim":
             assert {"B601_BUS", "B601_ENABLE"} <= set(adapter.pinned) <= set(adapter.env), name
+
+
+# What the trajectory executor of a real flow runs with, every variable the renderer writes, at today's values. A
+# change of a dora-moveit default (or of the manifest's tolerances) fails here before it reaches the arm.
+REAL_EXECUTOR_ENV = {
+    "ROBOT_CONFIG_MODULE": "", "ARM_CONTROLLER_MODE": "setpoint", "ARM_CONTROLLER_TIMING": "exact",
+    "EXEC_VELOCITY_SCALE": "0.5", "EXEC_ACCEL_SCALE": "0.5", "ARRIVAL_TOLERANCE": "0.04",
+    "ARRIVAL_TIMEOUT_S": "2.0", "SETPOINT_EXPIRY_S": "0.1", "START_LIMIT_TOLERANCE": "0.05",
+}
+SHELL_NOISE = {  # what a shell might have left exported; none of it may reach the real flows' executor or arm
+    "ARRIVAL_TOLERANCE": "0.5", "ARRIVAL_TIMEOUT_S": "60", "SETPOINT_EXPIRY_S": "5", "START_LIMIT_TOLERANCE": "1",
+    "EXEC_VELOCITY_SCALE": "1.0", "EXEC_ACCEL_SCALE": "1.0", "ARM_CONTROLLER_TIMING": "controller",
+    "ARM_CONTROLLER_MODE": "trajectory", "ROBOT_CONFIG_MODULE": "some.config",
+    "B601_GRAVITY": "0", "B601_HW_CONFIG": "/elsewhere/hw.yaml",
+}
+
+
+@pytest.mark.parametrize("name", REAL)
+def test_real_executor_env_pinned(name, tmp_path, monkeypatch):
+    for k, v in SHELL_NOISE.items():
+        monkeypatch.setenv(k, v)
+    ex = env(load(name, tmp_path)["trajectory_executor"])
+    assert set(ex) == set(REAL_EXECUTOR_ENV) | {"ROBOT_DESCRIPTION", "DORA_MOVEIT_CONTRACTS"}
+    assert {k: ex[k] for k in REAL_EXECUTOR_ENV} == REAL_EXECUTOR_ENV
+    assert Path(ex["DORA_MOVEIT_CONTRACTS"]).is_absolute()
+
+
+def test_probe_variant_keeps_the_real_arrival_tolerance(tmp_path):
+    # README P8: render.py --flow b601_rs_real_full --set APP_PROBE=1 (the --set is merged with the preset's)
+    nodes = load("b601_rs_real_full", tmp_path, set={"APP_PROBE": "1"})
+    app = env(nodes["app"])
+    assert app["APP_PROBE"] == "1"
+    assert app["APP_ARRIVAL_TOLERANCE"] == "0.04" and app["APP_SCALE"] == "1.0"
+    assert env(nodes["trajectory_executor"])["ARRIVAL_TOLERANCE"] == "0.04"
+
+
+@pytest.mark.parametrize("name", REAL + ["b601_rs_read"])
+def test_gravity_and_hw_config_written(name, tmp_path, monkeypatch):
+    # the node reads both (b601_rs_node/node.py): the hardware config picks motor ids, gains, directions and fault
+    # thresholds; B601_GRAVITY=0 turns off gravity compensation. Written at the node's own defaults, so a value left
+    # in the shell cannot change them on the real arm
+    from b601_rs_node import node as b601_node
+
+    monkeypatch.setenv("B601_GRAVITY", "0")
+    monkeypatch.setenv("B601_HW_CONFIG", "/elsewhere/hw.yaml")
+    arm = env(load(name, tmp_path)["arm"])
+    assert arm["B601_GRAVITY"] == "1"
+    hw = Path(arm["B601_HW_CONFIG"])
+    assert hw == REPO / "config" / "b601_rs.hw.yaml" == b601_node.REPO / "config" / "b601_rs.hw.yaml"
+    assert hw.is_file()
+
+
+def test_real_and_read_adapters_pin_gravity_and_hw_config():
+    adapters = load_package(REPO).adapters
+    for name in ("b601_rs_real", "b601_rs_read"):
+        assert {"B601_BUS", "B601_ENABLE", "B601_GRAVITY", "B601_HW_CONFIG"} <= set(adapters[name].pinned), name
