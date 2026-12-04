@@ -517,3 +517,36 @@ def test_exit_may_not_lower_with_a_read_fault_not_yet_latched(monkeypatch):
         ad.tick(clock())
     assert not ad.core.latched
     assert not ad.exit_may_lower()
+
+
+class SaggingBus(FakeBus):
+    """A real arm holding under kp: it settles `sag` below each joint's command (gravity model error)."""
+
+    def __init__(self, hw, start_joints, sag=0.003):
+        super().__init__(hw, start_joints)
+        self.sag = sag
+
+    def poll(self):
+        self._tick += 1
+        if not self.enabled:
+            return
+        for joint, (pos, _vel, kp, _kd, _tau) in self._last.items():
+            if kp > 0:
+                self.pos[joint] = pos - self.sag
+
+
+def test_release_keeps_the_hold_command_so_the_arm_does_not_move():
+    # P7 A6 (2026-12-03): after the release the arm crept 0.0023 rad (limit 0.002) before any new command: the hold
+    # target stepped from the estop's command to the measured position, which sits one holding error below it
+    bus = SaggingBus(HW, START)
+    _, arm, ad, clock = make(bus=bus)
+    cycles(ad, clock, 0.2, setpoint=[0.3, 0.4, 0.5, 0.1, 0.1, 0.1])
+    ad.on_estop("op", clock())
+    cycles(ad, clock, 0.5)
+    held = np.array([bus.motor_pos(j) for j in HW.joints])
+    ad.on_release("r1", clock())
+    cycles(ad, clock, 0.5)
+    assert np.array([bus.motor_pos(j) for j in HW.joints]) == pytest.approx(held, abs=1e-9)
+    assert ad.status(clock()).estop is None
+    cycles(ad, clock, 0.3, setpoint=[0.35, 0.45, 0.55, 0.15, 0.15, 0.15])  # a new command moves it as usual
+    assert bus.motor_pos("joint1") > held[0] + 0.01

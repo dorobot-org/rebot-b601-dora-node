@@ -41,6 +41,7 @@ from dora_moveit.controller.messages import (
 )
 
 CYCLE_SLACK = 0.25  # a tick up to this fraction of a period early still starts the next cycle (jitter)
+KEEP_MAX = 0.05  # rad: after a release the held command is kept only this close to the core's hold target
 
 
 def make_core(desc, defaults: ContractDefaults = DEFAULTS) -> SetpointAdapterCore:
@@ -65,6 +66,9 @@ class B601Adapter:
         self.gate = (1.0 - CYCLE_SLACK) * self.period  # a 20 ms tick 0-3 ms late is still every cycle
         self._last_cycle: Optional[float] = None
         self._hw_fault = False  # the current latch came from (or met) a hardware fault: damp
+        # after a release of a held estop: (the core's hold target, the command the motors already hold); while the
+        # core holds that target the motors keep their command (see _what_to_send)
+        self._keep: Optional[list] = None
         self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
 
     # ------------------------------------------------------------ contract inputs
@@ -90,6 +94,8 @@ class B601Adapter:
         if self._read_fault is not None:  # the fault is still there: latch again before anyone sees it released
             self.core.on_fault(self._read_fault, latch=True, now=now)
             return
+        if self.arm.mode in ("hold", "estop") and self.arm.cmd is not None:  # held (not damped): keep holding there
+            self._keep = [None, self.arm.cmd.copy()]
         self._hw_fault = False
 
     def exit_may_lower(self) -> bool:
@@ -129,7 +135,19 @@ class B601Adapter:
             return "damp", None
         if cmd.target is None:  # nothing measured yet
             return "none", None
-        return cmd.kind, np.asarray(cmd.target[self.chain], dtype=float)
+        target = np.asarray(cmd.target[self.chain], dtype=float)
+        if self._keep is not None:
+            # The core releases to a hold at the position measured then. The motors were already holding the arm
+            # there, one holding error (gravity model) away from their command: stepping the command to the
+            # reading would move the arm by that error (P7 A6: 0.0023 rad, the contract allows 0.002). Keep the
+            # command while the core holds that target; anything else (a new command, a stop) ends it.
+            if self._keep[0] is None:
+                self._keep[0] = target
+            if cmd.kind == "hold" and np.array_equal(target, self._keep[0]) and \
+                    np.max(np.abs(self._keep[1] - target)) <= KEEP_MAX:
+                return "hold", self._keep[1]
+            self._keep = None
+        return cmd.kind, target
 
     def status(self, now: float) -> ArmStatus:
         """The ``arm_status`` now, stamped with the wall clock."""

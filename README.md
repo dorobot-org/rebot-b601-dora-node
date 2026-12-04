@@ -117,7 +117,8 @@ What it does:
   `issued`, then `confirmed` once the arm is still).
 - **`estop` holds in place** (decision B1). The contract `estop` latches; the arm holds the position measured when
   it came, with kp as configured and gravity feedforward, and follows no setpoint until `release`. `release`
-  holds where the arm is; it does not resume the earlier motion.
+  holds where the arm is; it does not resume the earlier motion. The motors keep the command they held the
+  estop with (P7 A6, 2026-12-03: stepping it to the reading moved the arm by its holding error, 0.0023 rad).
 - **Hardware faults latch and damp.** No fresh feedback from a motor for 5 reads (`fault: link_lost`), a motor
   above 70 C (`over_temperature:<joint>`), or a tracking error above 0.35 rad for 25 reads
   (`tracking_error:<joint>`) latch an estop with the fault as reason; the motors then get damping only (kp 0, no
