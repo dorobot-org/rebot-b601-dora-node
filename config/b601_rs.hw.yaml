@@ -11,7 +11,8 @@ channel: can0
 control_hz: 50                 # one MIT command per motor per tick
 # The three hardware faults below latch (contract estop with the fault as reason, fault: link_lost,
 # tracking_error:<joint>, over_temperature:<joint>) and DAMP the motors until release: the arm sinks slowly. A
-# contract estop (the estop input) instead holds in place with kp and gravity feedforward.
+# contract estop (the estop input) instead holds in place with kp (and gravity feedforward once the first motion
+# started it: none from enable until then, README).
 damp_kd_scale: 1.0             # damping (hardware fault, exit): kp = 0, kd = this * the motor's kd; sinks slowly
 max_tracking_error: 0.35       # rad between command and feedback ...
 tracking_breach_ticks: 25      # ... for this many ticks in a row -> latched fault tracking_error:<joint>, damped

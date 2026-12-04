@@ -8,11 +8,11 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   ``stale_feedback_ticks`` reads in a row), ``"over_temperature:<joint>"`` (above ``max_temperature_c``),
   ``"tracking_error:<joint>"`` (command and measurement further apart than ``max_tracking_error`` for
   ``tracking_breach_ticks`` reads in a row, checked only while holding or tracking). ``None``: all well.
-- ``drive(kind, target, now)``: ``hold`` / ``estop`` hold ``target`` (kp as configured, gravity feedforward at
-  the measured position, see below); ``track`` moves the command toward ``target`` with at most the description's velocity
-  and acceleration (none in the description: full speed in ``FULL_SPEED_S``), over the measured time since the
-  last ``drive`` (clamped to ``MAX_DT_PERIODS`` control periods, so a stall does not make a jump); a target
-  within ``limit_tolerance`` outside a joint limit is clipped to it (the arm rests on hard stops a little past
+- ``drive(kind, target, now)``: ``hold`` / ``estop`` hold ``target`` (kp as configured, gravity feedforward
+  at the measured position, see below); ``track`` moves the command toward ``target`` with at most the
+  description's velocity and acceleration (none in the description: full speed in ``FULL_SPEED_S``), over the
+  measured time since the last ``drive`` (clamped to ``MAX_DT_PERIODS`` control periods, so a stall does not
+  make a jump); a target within ``limit_tolerance`` outside a joint limit is clipped to it (the arm rests on hard stops a little past
   the description's limits), further out is a ``ValueError`` (the core refuses such setpoints first); ``damp``:
   kp 0 and damping only, no feedforward (the arm sinks slowly under gravity); ``none``: nothing. Without
   ``enable`` nothing is ever sent.

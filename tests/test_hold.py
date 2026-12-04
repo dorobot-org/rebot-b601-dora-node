@@ -33,6 +33,17 @@ def test_holds_then_damps_then_disables():
     assert report["fault"] is None
 
 
+def test_holds_with_the_gravity_feedforward_from_the_start():
+    # the node waits for the first motion before its feedforward; hold.py holds a lifted arm, so it ramps it in
+    from b601_rs_node.controller import FF_RAMP_S, ArmController as Arm
+
+    bus = FakeBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    clock = FakeClock()
+    arm = Arm(bus, HW, *LIM, gravity=lambda q: np.full(6, 1.0), clock=clock, sleep=clock.sleep)
+    run(arm, hold_s=FF_RAMP_S + 0.2, damp_s=0.1, out=lambda s: None, sleep=clock.sleep)
+    assert any(c[5] == pytest.approx(1.0) for c in bus.commands)
+
+
 def test_fault_while_holding_stops_the_hold():
     bus = FakeBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
     arm = ArmController(bus, HW, *LIM)

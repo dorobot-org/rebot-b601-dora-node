@@ -288,6 +288,15 @@ def test_feedforward_ramps_in_from_the_first_track_and_stays():
         t += DT
 
 
+def test_enable_again_starts_without_feedforward():
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
+    arm.start(enable=True)
+    ramp_in_feedforward(arm)
+    n = len(bus.commands)
+    arm.enable()
+    assert all(c[5] == 0.0 for c in bus.commands[n:])
+
+
 def test_damp_then_hold_keeps_the_ramped_feedforward():
     bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
     arm.start(enable=True)

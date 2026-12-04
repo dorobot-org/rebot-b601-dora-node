@@ -9,9 +9,9 @@ status cadence, truth log) is the node's.
 - Each cycle: read the motors, give the core the measured position (velocity unknown: the motors' reported
   velocity is wrong in scale and sign), report a hardware fault to the core (latched), then send what the core
   says: ``track`` and ``hold`` as such; a contract ``estop`` holds the position measured when it came, with kp as
-  configured and gravity feedforward (B1: the fastest stop for a lifted arm; damping would let it sink to its hard
-  stops); a latch caused by a hardware fault (``link_lost``, ``over_temperature:<joint>``,
-  ``tracking_error:<joint>``) damps instead (kp 0), because the measurement or the control is not to be trusted,
+  configured and gravity feedforward once the first motion started it (controller; B1: the fastest stop for a
+  lifted arm; damping would let it sink to its hard stops); a latch caused by a hardware fault (``link_lost``,
+  ``over_temperature:<joint>``, ``tracking_error:<joint>``) damps instead (kp 0), because the measurement or the control is not to be trusted,
   until ``release``. A release while the last read still reported the fault latches again at once, inside
   ``on_release`` (the status then shows the release ``done`` and the estop still set: never the estop cleared).
 - Every valid setpoint is followed, the first one after start or release too, however far from the arm (contract
