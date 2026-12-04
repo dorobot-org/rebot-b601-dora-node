@@ -14,6 +14,10 @@ status cadence, truth log) is the node's.
   ``tracking_error:<joint>``) damps instead (kp 0), because the measurement or the control is not to be trusted, until
   ``release``. A release while the last read still reported the fault latches again at once, inside ``on_release``
   (the status then shows the release ``done`` and the estop still set: never the estop cleared).
+- A release of a held estop (not of a hardware fault) holds at the position measured then, but the motors keep the
+  command they held the estop with (not stepped to the reading, which sits one holding error away: P7 A6) while the
+  core holds that target and the two are within ``KEEP_MAX``, checked once, on the first cycle after the release.
+  A setpoint, a stop, an estop, a lost upstream or a hardware fault ends it.
 - Every valid setpoint is followed, the first one after start or release too, however far from the arm (contract
   item 3; L1's expiry and release scenarios send steps). Speed and acceleration stay within the description's
   (``ArmController.drive("track")``), and dora-moveit's executor starts every trajectory from the measured
@@ -81,20 +85,24 @@ class B601Adapter:
         self.core.refuse(reason, now)
 
     def on_stop(self, id: str, now: float) -> None:
+        self._keep = None  # a stop holds where the arm is
         self.core.on_stop(id, now)
 
     def on_estop(self, reason: str, now: float) -> None:
+        self._keep = None
         self.core.on_estop(reason, now)
 
     def on_release(self, id: str, now: float) -> None:
         was_latched = self.core.latched
+        self._keep = None
         self.core.on_release(id, now)
         if not (was_latched and not self.core.latched):
             return
         if self._read_fault is not None:  # the fault is still there: latch again before anyone sees it released
             self.core.on_fault(self._read_fault, latch=True, now=now)
             return
-        if self.arm.mode in ("hold", "estop") and self.arm.cmd is not None:  # held (not damped): keep holding there
+        # held (not damped, not after a hardware fault): keep holding there
+        if not self._hw_fault and self.arm.mode in ("hold", "estop") and self.arm.cmd is not None:
             self._keep = [None, self.arm.cmd.copy()]
         self._hw_fault = False
 
@@ -106,6 +114,7 @@ class B601Adapter:
                 and self.arm.mode != "damp")  # damping: a hardware fault was just released, no hold yet
 
     def on_upstream_lost(self, port: str, now: float) -> None:
+        self._keep = None
         self.core.on_upstream_lost(port, now)
 
     # ------------------------------------------------------------ control cycle
@@ -120,7 +129,7 @@ class B601Adapter:
         q = self.arm.q.copy()
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:
-            self._hw_fault = True
+            self._hw_fault, self._keep = True, None
             self.core.on_fault(fault, latch=True, now=now)
         kind, target = self._what_to_send(now)
         self.arm.drive(kind, target, now)
@@ -132,6 +141,7 @@ class B601Adapter:
         if not self.enabled:
             return "none", None
         if self.core.latched and self._hw_fault:
+            self._keep = None
             return "damp", None
         if cmd.target is None:  # nothing measured yet
             return "none", None

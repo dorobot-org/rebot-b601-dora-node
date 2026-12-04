@@ -550,3 +550,57 @@ def test_release_keeps_the_hold_command_so_the_arm_does_not_move():
     assert ad.status(clock()).estop is None
     cycles(ad, clock, 0.3, setpoint=[0.35, 0.45, 0.55, 0.15, 0.15, 0.15])  # a new command moves it as usual
     assert bus.motor_pos("joint1") > held[0] + 0.01
+
+
+def test_keep_does_not_survive_a_hardware_fault():
+    # review of 1586e60, I1: a fault in the first tick after the release damped the arm with the keep still set; the
+    # fault's release then sent the pre-fault command and drove the sunk arm back up
+    bus = SaggingBus(HW, START)
+    _, arm, ad, clock = make(bus=bus)
+    cycles(ad, clock, 0.2, setpoint=[0.3, 0.4, 0.5, 0.1, 0.1, 0.1])
+    ad.on_estop("op", clock())
+    cycles(ad, clock, 0.5)
+    ad.on_release("r1", clock())
+    bus.temps["joint3"] = 71.0  # the very next read reports the fault
+    js, status = cycles(ad, clock, 0.2)
+    assert status.fault == "over_temperature:joint3"
+    for j in HW.joints:  # damped, the arm sinks
+        bus.pos[j] -= 0.02
+    bus.temps["joint3"] = 40.0
+    cycles(ad, clock, 0.1)
+    sunk = arm.q.copy()
+    ad.on_release("r2", clock())
+    cycles(ad, clock, 0.1)
+    assert ad.status(clock()).estop is None
+    assert last_cmd(bus) == pytest.approx(sunk, abs=1e-9)  # holds where it sank, not the command from before
+
+
+def test_stop_ends_the_keep():
+    # review of 1586e60, M2: a stop holds where the arm is, whether or not the reading repeats bit for bit
+    bus = SaggingBus(HW, START)
+    _, arm, ad, clock = make(bus=bus)
+    cycles(ad, clock, 0.2, setpoint=[0.3, 0.4, 0.5, 0.1, 0.1, 0.1])
+    ad.on_estop("op", clock())
+    cycles(ad, clock, 0.5)
+    ad.on_release("r1", clock())
+    cycles(ad, clock, 0.1)
+    reading = arm.q.copy()
+    ad.on_stop("s1", clock())
+    ad.tick(clock())
+    assert last_cmd(bus) == pytest.approx(reading, abs=1e-9)
+
+
+@pytest.mark.parametrize("event", ["estop", "upstream_lost"])
+def test_estop_and_upstream_lost_end_the_keep(event):
+    bus = SaggingBus(HW, START)
+    _, arm, ad, clock = make(bus=bus)
+    cycles(ad, clock, 0.2, setpoint=[0.3, 0.4, 0.5, 0.1, 0.1, 0.1])
+    ad.on_estop("op", clock())
+    cycles(ad, clock, 0.5)
+    ad.on_release("r1", clock())
+    cycles(ad, clock, 0.1)
+    if event == "estop":
+        ad.on_estop("op2", clock())
+    else:
+        ad.on_upstream_lost("setpoint", clock())
+    assert ad._keep is None
