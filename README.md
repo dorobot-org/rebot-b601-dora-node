@@ -91,6 +91,11 @@ python <dora-moveit>/tools/render/render.py --package . --workspace build/ws-pro
 dora run build/ws-probe/flows/b601_rs_fake/b601_rs_fake.gen.yml --stop-after 90s
 ```
 
+**On the real arm (P3-P5, P8) start the flow with `tools/run_real.sh <flow>.gen.yml [dora run options]`
+instead of `dora run`**: it runs `dora run` in its own session and passes it exactly one SIGINT however many the
+terminal sends for one Ctrl-C press (see [Residual risks](#residual-risks-and-operating-notes)); `--log FILE` keeps
+a copy of the output (do not pipe it into `tee`).
+
 Every flow is rendered first, then run: `render.py` (dora-moveit's `tools/render`, its README) builds
 `<workspace>/flows/<flow>/<flow>.gen.yml` from this package's manifest and dora-moveit's own backbone, with absolute
 paths (it runs from any directory) and `# render id: <16 hex digits>` on its first line (`render.json` next to it
@@ -312,7 +317,13 @@ runs, not a flow in general (`render.json` next to each `.gen.yml`).
   to 0.01 after the disable; joints 5 and 6 stayed). An arm not at rest (after an estop, a hardware fault, a lowering that stopped), still sinking, or
   a bus error during the damping, leaves the motors damping (or on their last frame), not disabled (see The node):
   support the arm, lower it onto its stops by hand, and cut the 48 V.
-- **Ctrl-C under `dora run`** (the dataflows): press Ctrl-C **once** and wait, at most 10 s, for
+- **Ctrl-C under `tools/run_real.sh`** (the real-arm dataflows; SIGTERM and SIGHUP take the same path): press
+  Ctrl-C once and wait, at most 10 s, for `[b601_rs] motors disabled`. The script forwards the first signal to
+  `dora run` as one SIGINT and prints and ignores every later one (`[run_real] SIGINT #2 ignored ...`); it never
+  escalates. Some terminals send one press as several SIGINTs about 0.2 s apart (seen 2026-12-04, see
+  [Rendered flows on the real arm](#rendered-flows-on-the-real-arm-2026-12-04)): under plain `dora run` that is a
+  second Ctrl-C.
+- **Ctrl-C under plain `dora run`**: press Ctrl-C **once** and wait, at most 10 s, for
   `[b601_rs] motors disabled` (or the left-damping warning). dora sends SIGTERM 10 s after its STOP and SIGKILL 5 s
   later. **A second Ctrl-C kills the node at once**: if it was lowering the arm, the motors keep the last lowering
   frame (enabled, kp, holding there); if it was damping, the motors keep the damp frame (enabled,
@@ -333,12 +344,14 @@ runs, not a flow in general (`render.json` next to each `.gen.yml`).
   |---|---|
   | `dora run` (P5, P8), the app finished, the arm holding; Ctrl-C once | dora: `received ctrlc signal -> stopping all dataflows`; the node damps, `motors disabled` 0.5 s later (arm at rest); `dora run` exits 0 |
   | `dora run`, a second Ctrl-C | `received second ctrlc signal -> exit immediately`: the node is killed wherever it is (see above) |
+  | `tools/run_real.sh`, one press sent as three SIGINTs 0.25 s apart (fake bus, 2026-12-04) | `dora run` gets one SIGINT: `received ctrlc signal`, `motors disabled`, exit 0; the script prints `SIGINT #2 ignored`, `SIGINT #3 ignored` |
   | `run.py`, Ctrl-C during the exit damping after a scenario ended (0.05 s and 1 s into it) | `run.py` forwards one SIGINT; dora logs the *first* Ctrl-C line, the damping runs to its end (all 8 s on an arm still sinking, then the left-damping warnings), the node exits normally, `run.py` exits 130, no report |
   | `run.py`, Ctrl-C while a scenario runs, its `--stop-after` then due during the damping (A8) | the same: the later STOP does not count as a second Ctrl-C, the damping is not cut short |
   | `run.py`, more Ctrl-C presses | ignored by `run.py`; `dora run` still has had one SIGINT only |
 
   So under `run.py` one Ctrl-C at any moment, the post-scenario damping included, never cuts the exit damping
-  short. Under plain `dora run` only the second Ctrl-C does.
+  short. Under plain `dora run` only the second Ctrl-C does; `tools/run_real.sh` gives the same one-SIGINT
+  guarantee as `run.py` for the dataflows.
 - **Clean shell.** dora passes the shell's environment to every node (see Setup): a variable left in the shell
   that a flow does not write changes what it does (the check pattern covers every variable this package and
   dora-moveit's nodes in these flows read, other than dora's own). Run the check command of Setup before every
@@ -419,14 +432,15 @@ only `b601_rs_real_full` (P4's) is run again, in P8. The commands render the flo
 |---|---|---|---|---|
 | P1 read | no | `python tools/read_state.py --seconds 60`, then `python tools/pose_check.py` | All six answer; the angles at rest are near 0. Then pose the arm by hand (every joint away from zero; hold it, joints 2 and 3 fall back unpowered) and run `pose_check.py`: the model rendered at the angles read (`build/p1/pose_check.png`) must look like the arm. A joint bent the other way: flip its `direction` | all six answer; motor -> joint mapping = the vendor's (directions +1, offsets 0), checked by picture |
 | P2 hold | yes | `python tools/hold.py --hold 5 --damp 2` (lifted: add `--min-lift 0.3 --wait-lift 60`) | No motion when enabling; hold error under 0.02 rad; no fault while holding; the damped sink is slow | at rest: error 0.0088 rad; lifted (shoulder 0.72, elbow 0.61): 0.021 rad; damped sink ~0.1 rad/s. Since bc51fc4 `hold.py` disables only at rest: a lifted run ends `arm not at rest on its stops` (support, lower by hand, cut the 48 V) |
-| P3 small moves | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real && dora run build/ws/flows/b601_rs_real/b601_rs_real.gen.yml` (`APP_SCALE` 0.1) | `5/5 reached`, no estop | pre-contract node: 5/5 within 0.02 rad (worst 0.016) |
-| P4 full moves | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real_full && dora run build/ws/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` (`APP_SCALE` 1.0) | `5/5 reached`, no estop | pre-contract node: all five executed, no fault or estop, 35 C max; arrival within **0.04 rad**, lag in the direction of travel (0.02 not met: base and wrist roll at kp 50 stop 0.03-0.04 short) |
+| P3 small moves | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real && tools/run_real.sh build/ws/flows/b601_rs_real/b601_rs_real.gen.yml` (`APP_SCALE` 0.1) | `5/5 reached`, no estop | pre-contract node: 5/5 within 0.02 rad (worst 0.016) |
+| P4 full moves | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real_full && tools/run_real.sh build/ws/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` (`APP_SCALE` 1.0) | `5/5 reached`, no estop | pre-contract node: all five executed, no fault or estop, 35 C max; arrival within **0.04 rad**, lag in the direction of travel (0.02 not met: base and wrist roll at kp 50 stop 0.03-0.04 short) |
 
 ### P5-P8: the contract node on the real arm
 
 **Run P5-P8 inside `tmux` (or `screen`)**, also at the arm's own keyboard: `tmux new -s b601`, with the follow
 and grep terminals below as further tmux windows (Ctrl-b c). A closed terminal or a dropped SSH session under plain
-`dora run` (P5, P8) is not covered (only `run.py` handles SIGHUP); inside tmux the run goes on and you reattach
+`dora run` is not covered (`run.py` and `tools/run_real.sh` forward a SIGHUP as one SIGINT, but `dora run`'s
+output then goes nowhere); inside tmux the run goes on and you reattach
 with `tmux attach -t b601` (`screen`: `screen -S b601`, reattach `screen -r b601`). Lost a terminal anyway, outside
 tmux: handle it like a second Ctrl-C (support the arm, cut the 48 V).
 
@@ -487,10 +501,10 @@ prints its level with the selection, for example
 
 | Step | Powers motors | Command | Pass when |
 |---|---|---|---|
-| P5 read through the node | no | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_read && dora run build/ws/flows/b601_rs_read/b601_rs_read.gen.yml --stop-after 10s` | `[print_state]` lines with all six joints, near 0 at rest (joints 2 and 3 about -0.022), `enabled=False`, no fault; at the end `read only: the motors were never enabled` |
+| P5 read through the node | no | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_read && tools/run_real.sh build/ws/flows/b601_rs_read/b601_rs_read.gen.yml --stop-after 10s` | `[print_state]` lines with all six joints, near 0 at rest (joints 2 and 3 about -0.022), `enabled=False`, no fault; at the end `read only: the motors were never enabled` |
 | P6 L1, powered, no motion | yes | Three runs, each its own go, each with `W=build/real/<name>-$(date +%Y%m%d-%H%M%S); mkdir -p $W` first: `$L1 $REAL --work $W --only A1` (name `p6-a1`), `$L1 $REAL --work $W --only A2.state_rate` (`p6-a2-state`), `$L1 $REAL --work $W --only A2.status_rate` (`p6-a2-status`). Each runs only the 3 s `boot` scenario; `--only A2` would run every scenario | Each `level: L1 PASS (overridden: arrival_tolerance=0.04) (partial: --only ...)`; the arm does not move; each ends with `[b601_rs] motors disabled`; the failure grep prints nothing; `wall_s` within `length_s` + 3 s (see below) |
 | P7 L1, motion | yes | One at a time, each its own go, each in a fresh `W` (`p7-a3`, ...): `$L1 $REAL --work $W --only <x>` for `A3`, `A4`, `A5`, `A6`, `A7`, `A8`. Once all pass, the whole L1 in one run (`W=build/real/p7-all-...`): `$L1 $REAL --work $W`. This full run, with `--confirm-each` from `$REAL`, is the real-arm L1 record | Each PASS and the failure grep prints nothing. See below for what each does |
-| P8 moves through the gate | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real_full && dora run build/ws/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws-probe --flow b601_rs_real_full --set APP_PROBE=1 && dora run build/ws-probe/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` | First: `done: 5/5 reached` (its first move goes to home, all zeros, from wherever P7 left joint 1 and the wrist). With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. `probe: NOT RUN (...)` or `probe: ABORTED (...)` is a fail: the arm stays latched (holding for the probe's estop, damping for a hardware fault: support a lifted arm); Ctrl-C once as below and report. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warnings: see the rules) |
+| P8 moves through the gate | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real_full && tools/run_real.sh build/ws/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws-probe --flow b601_rs_real_full --set APP_PROBE=1 && tools/run_real.sh build/ws-probe/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` | First: `done: 5/5 reached` (its first move goes to home, all zeros, from wherever P7 left joint 1 and the wrist). With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. `probe: NOT RUN (...)` or `probe: ABORTED (...)` is a fail: the arm stays latched (holding for the probe's estop, damping for a hardware fault: support a lifted arm); Ctrl-C once as below and report. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warnings: see the rules) |
 
 **After each P6 run: the start time.** `run.py` gives each scenario `--stop-after` of `length_s` + 3 s; a slow
 start of the real node (gravity model, motorbridge, reading, `ensure_mode`, enable) eats that margin, and dora's
@@ -613,7 +627,7 @@ sent three SIGINTs about 0.25 s apart for one press in a test, which matches the
 of the small-move run (+0.21 s). dora exits at once on the second and kills the nodes, so the arm node never lowers
 and disables: support the arm and cut the 48 V, as for any second Ctrl-C. The full-move runs above started dora in
 its own session behind a small shell wrapper that forwards only the first SIGINT and ignores the rest; with it, one
-press ended both runs cleanly. Shipping such a wrapper with this package is an open item.
+press ended both runs cleanly. That wrapper is now `tools/run_real.sh`, and P3-P5 and P8 use it.
 
 dora drops at most a few `tick` inputs of `arm` while the node enables (start-up only) and `robot_state` inputs of
 `planning_scene` (it reads once a second): queue-size warnings in the log, not faults.
