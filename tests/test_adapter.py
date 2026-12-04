@@ -604,3 +604,18 @@ def test_estop_and_upstream_lost_end_the_keep(event):
     else:
         ad.on_upstream_lost("setpoint", clock())
     assert ad._keep is None
+
+
+def test_a_second_release_with_nothing_latched_keeps_the_keep():
+    # review of e232778, I2: a release with nothing latched changes nothing (core), so it must not end the keep
+    bus = SaggingBus(HW, START)
+    _, arm, ad, clock = make(bus=bus)
+    cycles(ad, clock, 0.2, setpoint=[0.3, 0.4, 0.5, 0.1, 0.1, 0.1])
+    ad.on_estop("op", clock())
+    cycles(ad, clock, 0.5)
+    held = np.array([bus.motor_pos(j) for j in HW.joints])
+    ad.on_release("r1", clock())
+    cycles(ad, clock, 0.2)
+    ad.on_release("r2", clock())
+    cycles(ad, clock, 0.3)
+    assert np.array([bus.motor_pos(j) for j in HW.joints]) == pytest.approx(held, abs=1e-9)

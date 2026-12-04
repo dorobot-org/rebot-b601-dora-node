@@ -94,10 +94,10 @@ class B601Adapter:
 
     def on_release(self, id: str, now: float) -> None:
         was_latched = self.core.latched
-        self._keep = None
         self.core.on_release(id, now)
-        if not (was_latched and not self.core.latched):
+        if not (was_latched and not self.core.latched):  # nothing released: changes nothing, the keep too
             return
+        self._keep = None
         if self._read_fault is not None:  # the fault is still there: latch again before anyone sees it released
             self.core.on_fault(self._read_fault, latch=True, now=now)
             return
