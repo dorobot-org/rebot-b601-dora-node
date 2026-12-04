@@ -22,7 +22,7 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   at the rest pose), which the contract forbids at start. An arm enabled while lifted sags under kp alone until
   the first motion (elbow about 0.05 rad, as in P3); every powered step starts from rest.
 - ``close(lower)``: if enabled and ``lower`` (the node passes it when nothing is latched: no estop, no hardware
-  fault), ``exit_lower`` first lowers the rest joints (``hw.rest_joints``) under power to their lower limit; then
+  fault), ``exit_lower`` first brings the rest joints (``hw.rest_pose``) under power to their rest positions; then
   ``exit_damp`` (damp until still); then disable, **only if every rest joint is at rest** (``at_rest``). Still is
   not at rest: in P7 A3 friction held a damped arm lifted, it counted as still, the disable dropped it. An arm not
   at rest, or not seen still after ``exit_damp``'s ``max_s``, is left damping (kp 0), not disabled. A bus error while damping (a dead or
@@ -83,6 +83,7 @@ class ArmController:
         self.amax = np.array([v / FULL_SPEED_S if a is None else float(a) for v, a in zip(self.vmax, acc)])
         self.period = 1.0 / hw.control_hz
         self._rest_idx = [hw.joints.index(j) for j in hw.rest_joints]
+        self._rest_q = dict(zip(self._rest_idx, hw.rest_positions))
         self.enabled = False
         self.enable_attempted = False
         self.q = np.zeros(n)
@@ -180,10 +181,19 @@ class ArmController:
         return self._mode
 
     def at_rest(self) -> bool:
-        """Every rest joint (``hw.rest_joints``) at most ``hw.rest_tolerance`` above its lower limit, and at most
-        ``UNTRUSTED_BELOW`` below it (the stops are 0.022 below; further below is a wrong reading, not rest)."""
-        return all(self.lower[i] - UNTRUSTED_BELOW <= self.q[i] <= self.lower[i] + self.hw.rest_tolerance
-                   for i in self._rest_idx)
+        """Every rest joint (``hw.rest_pose``) within its rest band (``_rest_band``)."""
+        return all(self._rest_band(i)[0] <= self.q[i] <= self._rest_band(i)[1] for i in self._rest_idx)
+
+    def _on_stop(self, i: int) -> bool:
+        """The rest position of joint ``i`` is its lower limit: it rests on a hard stop there."""
+        return self._rest_q[i] <= self.lower[i] + 1e-9
+
+    def _rest_band(self, i: int):
+        """(lowest, highest) reading of rest joint ``i`` that is at rest: ``hw.rest_tolerance`` either side of its
+        rest position; on a hard stop down to ``UNTRUSTED_BELOW`` below it (the stops are 0.022 below the limit;
+        further below is a wrong reading, not rest)."""
+        r, tol = self._rest_q[i], self.hw.rest_tolerance
+        return (r - (UNTRUSTED_BELOW if self._on_stop(i) else tol), r + tol)
 
     def _rest_report(self) -> str:
         return ", ".join(f"{self.hw.motors[i].joint} {self.q[i]:+.3f}" for i in self._rest_idx)
@@ -263,16 +273,17 @@ class ArmController:
         return "not_disabled" if sent is False else "disabled"
 
     def exit_lower(self) -> bool:
-        """Lower the rest joints under power (kp, gravity feedforward) toward their lower limit, the other joints
-        holding: a straight line in joint space, minimum-jerk in time, peak speed ``hw.exit_lower_speed``, the
+        """Bring the rest joints under power (kp, gravity feedforward) to their rest positions (joints 2/3 down to
+        their stops, joint 4 to its hanging position), the other joints holding: a straight line in joint space, minimum-jerk in time, peak speed ``hw.exit_lower_speed``, the
         whole lowering (with up to 1 s for the arm to settle) within ``hw.exit_lower_max_s``. A lift too large for
         that is lowered only part of the way (the arm is then left damping, not at rest). Returns True when the
         arm is at rest.
 
         It starts from a command at rest, never carrying on a motion: while tracking, the command stops where it is
         (a step, as the contract's stop), its velocity dropped; after damping (a released hardware fault) the
-        command is stale and the lowering starts from the measured position. A rest joint never goes above where
-        it is measured or commanded, and is never raised.
+        command is stale and the lowering starts from the measured position. A joint resting on a stop (joints
+        2/3) never goes above where it is measured or commanded, and is never raised; a rest joint already at rest
+        is not moved; joint 4 starts from where it is measured.
 
         Stops at once, returning False (``close`` then damps), on a hardware fault from ``read`` (``link_lost``,
         ``tracking_error``, ``over_temperature``), on the arm not following (any joint more than
@@ -281,8 +292,8 @@ class ArmController:
         hw = self.hw
         active = self._mode in ("hold", "track", "estop") and self.cmd is not None
         start = self.cmd.copy() if active else self.q.copy()
-        for i in self._rest_idx:
-            start[i] = min(start[i], self.q[i])
+        for i in self._rest_idx:  # never from above where it is (a stop joint) / from where it is (others)
+            start[i] = min(start[i], self.q[i]) if self._on_stop(i) else self.q[i]
         self.cmd = start.copy()  # the command at rest from here on: no velocity carried into the lowering
         self._w[:] = 0.0
         self._s_dot[:] = 0.0
@@ -290,7 +301,9 @@ class ArmController:
         self._mode = "hold"
         goal = start.copy()
         for i in self._rest_idx:
-            goal[i] = min(start[i], self.lower[i])
+            lo, hi = self._rest_band(i)
+            if start[i] > hi or (start[i] < lo and not self._on_stop(i)):
+                goal[i] = self._rest_q[i]  # a stop joint below its band: a wrong reading, not moved (at_rest False)
         dist = float(np.max(np.abs(goal - start)))
         if dist <= 0.0:
             if not self.at_rest():  # a rest joint reads further below its limit than the stops allow

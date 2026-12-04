@@ -735,6 +735,22 @@ def test_interrupt_during_a_close_without_enabled_motors_sends_no_mit_frame(caps
 # ---------------------------------------------------------------- exit: lowering, and disable only at rest
 
 LIFTED = (0.96, 0.60, 0.64, 0.56, -0.61, 0.90)  # where P7 A3 left the arm (2026-12-03)
+REST_POSE = dict(zip(HW.rest_joints, HW.rest_positions))
+
+
+def test_the_rest_pose_includes_the_wrist_pitch():
+    # P7 A3 rerun: joint 4 held at 0.566 by friction while damped swung down to 0.01 after the disable
+    assert REST_POSE == {"joint2": 0.0, "joint3": 0.0, "joint4": 0.0}
+
+
+def test_joint4_below_its_rest_is_brought_up_to_it():
+    start = (0.0, -0.022, -0.022, -0.4, 0.0, 0.0)
+    bus, arm, clock = make(start_joints=start)
+    arm.start(enable=True)
+    assert not arm.at_rest()
+    assert arm.close(lower=True) == "disabled"
+    assert bus.motor_pos("joint4") == pytest.approx(0.0, abs=1e-3)
+    assert bus.motor_pos("joint2") == pytest.approx(-0.022)  # on its stop: not moved
 
 
 def test_a_still_lifted_arm_is_never_disabled(capsys):
@@ -747,7 +763,7 @@ def test_a_still_lifted_arm_is_never_disabled(capsys):
     assert bus.disable_calls == 0 and bus.enabled is True
     assert bus.commands[n:] and all(c[3] == 0.0 for c in bus.commands[n:])  # damp frames only, no lowering
     err = capsys.readouterr().err
-    assert "arm still but not at rest on its stops (joint2 +0.600, joint3 +0.640)" in err
+    assert "arm still but not at rest on its stops (joint2 +0.600, joint3 +0.640, joint4 +0.560)" in err
 
 
 def lowering_frames(bus, n):
@@ -765,8 +781,11 @@ def test_exit_lowers_a_lifted_arm_onto_its_stops_then_disables(capsys):
     for j, q0 in zip(HW.joints, LIFTED):
         if j in HW.rest_joints:
             xs = by_joint[j]
-            assert all(b <= a + 1e-12 for a, b in zip(xs, xs[1:])), f"{j} never rises"
-            assert xs[-1] == pytest.approx(LOWER[HW.joints.index(j)], abs=1e-6)  # down to the lower limit
+            rest = REST_POSE[j]
+            # joints 2/3 stop at their limit; joint 4 (rest 0 is no limit) may overshoot a hair and come back
+            slack = 1e-12 if rest == LOWER[HW.joints.index(j)] else 1e-3
+            assert all(b <= a + slack for a, b in zip(xs, xs[1:])), f"{j} never rises"
+            assert xs[-1] == pytest.approx(rest, abs=1e-4)  # down to its rest position
             steps = [abs(b - a) / DT for a, b in zip(xs, xs[1:])]
             assert max(steps) <= HW.exit_lower_speed * 1.05  # peak speed
         else:

@@ -144,11 +144,12 @@ What it does:
   contract wants no motion at start. An arm enabled while lifted therefore sags under kp alone until the first
   motion (elbow about 0.05 rad): start from rest. `tools/hold.py` ramps it in at once (it holds a lifted arm).
 - **On exit** (dora's STOP, or the node's inputs ending), **if nothing is latched** (no estop, no hardware fault),
-  the node first **lowers joints 2 and 3 under power onto their stops**: `[b601_rs] lowering the arm onto its
+  the node first **brings joints 2, 3 and 4 under power to rest**: joints 2 and 3 down onto their stops, joint 4
+  (wrist pitch) to 0, where it hangs with the arm folded: `[b601_rs] lowering the arm onto its
   stops (joint2 +0.600, joint3 +0.640, 4.0 s)`, a straight line in joint space to the lower limit 0, minimum-jerk,
   **at most 0.3 rad/s**, at most 6 s with the settling (`exit_lower_*` in the hardware config). A motion in
   progress is stopped first (the command stops where it is, as for a contract stop: no overshoot, no coming back);
-  joints 1 and 4-6 then hold there, and joints 2 and 3 never go up. A lift of more than 0.8 rad (P8 at full scale,
+  joints 1, 5 and 6 then hold there, joints 2 and 3 never go up, and joint 4 starts from where it is. A lift of more than 0.8 rad (P8 at full scale,
   a Ctrl-C mid-move) is lowered 0.8 rad only (`..., only 0.80 rad of it: the arm stays lifted`) and then left
   damping, lifted. The lowering stops at once, and the arm is damped, on a hardware fault, on a bus error, and when
   the arm does not follow (any joint 0.08 rad from its command for 0.2 s: **something, or a hand, is under it**):
@@ -157,7 +158,7 @@ What it does:
   exit; the 48 V switch does, and cutting it while the arm is up drops the arm from there. There is no lowering
   after an estop or a hardware fault (the arm may be blocked, or the control is not to be trusted), nor when the
   node left its loop by an error. Then the node damps the arm (kp 0) until it is still (every
-  joint within 0.005 rad for 0.5 s), and **disables the motors only if joints 2 and 3 are at rest** (at most
+  joint within 0.005 rad for 0.5 s), and **disables the motors only if joints 2, 3 and 4 are at rest** (joint 4 within 0.05 rad of 0; joints 2/3 at most
   0.05 rad above their lower limit), printing `[b601_rs] motors disabled`. **Still is not at rest:** in P7 A3
   (2026-12-03, before the lowering existed) friction held the damped arm at shoulder 0.60 / elbow 0.64, it counted
   as still, the disable removed the damping and **the arm dropped**. Now a still arm that is not at rest is left
@@ -245,7 +246,8 @@ dataflow from the hard stops reached 0/5 (`waypoint_out_of_limits`). dora-moveit
   `can0` must be brought up again (`sudo ip link set can0 up`).
 - **Exit takes at most 8 s, and may end with the motors left damping.** On exit the node lowers the arm onto
   its stops (nothing latched, at most 6 s), damps until still (8 s in all, at least 2 s of damping) and disables
-  only at rest (joints 2 and 3; the wrist is not checked, its gravity load is small). An arm not at rest (after an estop, a hardware fault, a lowering that stopped), still sinking, or
+  only at rest (joints 2, 3 and 4: in the P7 A3 rerun joint 4, held at 0.57 by friction while damped, swung down
+  to 0.01 after the disable; joints 5 and 6 stayed). An arm not at rest (after an estop, a hardware fault, a lowering that stopped), still sinking, or
   a bus error during the damping, leaves the motors damping (or on their last frame), not disabled (see The node):
   support the arm, lower it onto its stops by hand, and cut the 48 V.
 - **Ctrl-C under `dora run`** (the dataflows): press Ctrl-C **once** and wait, at most 10 s, for
@@ -465,8 +467,8 @@ This follows from the description and dora-moveit's `tools/conformance/arm_l1/sc
   | `boot`, `limits` | none |
 
   `estop` then makes one 0.1 rad move of every joint toward the middle, after the release.
-- **Nothing returns the arm to zero between scenarios.** The exit lowers joints 2 and 3 onto their stops (under
-  power; after `estop_bad` by hand, see the rules). Joint 1 (a vertical axis, no gravity load) and the wrist stay where the scenario left them, and the
+- **Nothing returns the arm to zero between scenarios.** The exit brings joints 2 and 3 onto their stops and joint 4 to 0
+  (under power; after `estop_bad` by hand, see the rules). Joint 1 (a vertical axis, no gravity load), joints 5 and 6 stay where the scenario left them, and the
   next scenario plans from there.
 
   In the full run joint 1 therefore swings both ways. An estimate from the P1 rest reading (joint 1 at -0.16),
@@ -485,7 +487,8 @@ This follows from the description and dora-moveit's `tools/conformance/arm_l1/sc
 
 - **Leave joint 1 and the wrist where they are; do not turn them back by hand between scenarios.**
   - Every move goes toward the middle by a fixed amount, so whatever the start, joint 1 stays within -1.01..+1.01,
-    joint 6 within -0.91..+0.91, joint 4 within -0.51..+0.68 and joint 5 about -0.63..+0.63. Joint 5 can also sag
+    joint 6 within -0.91..+0.91 and joint 5 about -0.63..+0.63; joint 4 is back at 0 after every exit (it moves
+    within -0.51..+0.68 in a scenario). Joint 5 can also sag
     a little under gravity while damped.
   - Turning them to "near 0" would not make the direction predictable: the sign of a reading a few hundredths from
     0 decides it.
@@ -497,7 +500,7 @@ P7, run by run:
 
 | Run | Scenarios | What the arm does (from where it starts) |
 |---|---|---|
-| `--only A3` | follow | The full 20 % move (joints 2 and 3 lift about 0.6 rad, joint 1 up to 1.01 rad toward 0), holds 1.2 s, then the exit lowers joints 2 and 3 under power onto their stops (about 4 s, peak 0.3 rad/s; joint 1 and the wrist stay), damps briefly and disables. **The first real run of this exit: watch the lowering; the arm must not drop** |
+| `--only A3` | follow | The full 20 % move (joints 2 and 3 lift about 0.6 rad, joint 1 up to 1.01 rad toward 0), holds 1.2 s, then the exit brings joints 2 and 3 onto their stops and joint 4 to 0 under power (about 4 s, peak 0.3 rad/s; joints 1, 5 and 6 stay), damps briefly and disables. Real arm 2026-12-03 (22e2f4a): lowered in 4.0 s, largest error 0.025 rad, no drop; joint 4 then swung down after the disable (fixed: joint 4 is a rest joint) |
 | `--only A4` | expiry | A step toward the same target, streamed 0.3 s: the command accelerates (2 rad/s^2 joints 1-3, 3 rad/s^2 joints 4-6) for about 0.4 s and stops when the last setpoint expires: about 0.16 rad on joints 1-3, 0.24 rad on joints 4-6 (fake arm: 0.17 and 0.25) |
 | `--only A5` | stop | Half the move, stopped at peak speed; holds 1.2 s; exit: lowered onto the stops, then disabled |
 | `--only A6` | estop, estop_bad | **Two scenarios, two lifts and two exits** (estop: lowered; estop_bad: left damping, see its end), each scenario after its own Enter. estop: half the move, estop at peak speed (the arm stops in place, B1, and stays while 1 s of further commands are dropped), release, then a 0.1 rad move of every joint toward its middle, held 1.2 s. estop_bad: the same up to the estop (sent as bytes that are not JSON), ends 0.2 s after it is confirmed, **still latched: no lowering**: the damped arm stays lifted (`arm not at rest on its stops`: support the arm, lower it by hand, cut the 48 V, switch it on again) or, if it sinks, ends `arm still sinking after 8 s` or, on its stops, `motors disabled` |

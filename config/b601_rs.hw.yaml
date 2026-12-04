@@ -21,10 +21,15 @@ max_temperature_c: 70.0       # a motor's MOS temperature above this -> latched 
                                # (P3 hold: 29 -> 36 C in 90 s)
 # Exit (dora's STOP). Bring-up P7 A3 (2026-12-03): damped (kp 0) at shoulder 0.60 / elbow 0.64, friction nearly
 # held the arm, it counted as still, the motors were disabled and the arm DROPPED. Now: with no latch (no estop, no
-# hardware fault) the rest joints are first lowered under power to their lower limit (the others hold), then
+# hardware fault) the rest joints are first brought under power to their rest positions (the others hold), then
 # damped; the motors are disabled only when every rest joint is at rest. Otherwise they are left damping.
-rest_joints: [joint2, joint3]  # unpowered these fall onto their hard stops (about -0.022, just below the limit 0)
-rest_tolerance: 0.05           # rad: at rest = at most this above the lower limit
+# P7 A3 rerun (2026-12-03): joint 4 (wrist pitch), held at 0.566 by friction while damped, swung down to 0.01 after
+# the disable: it is a rest joint too.
+rest_pose:                     # unpowered these fall: joints 2 and 3 onto their hard stops (about -0.022, just below
+  joint2: 0.0                  # their limit 0: a rest position at a lower limit is at rest down to 0.1 below it),
+  joint3: 0.0                  # joint 4 hangs at about 0 with the arm folded (rest readings -0.03..+0.01)
+  joint4: 0.0
+rest_tolerance: 0.05           # rad: at rest = within this of the rest position
 exit_lower_speed: 0.3          # rad/s: peak speed of the powered lowering (minimum-jerk, straight in joint space)
 exit_lower_max_s: 6.0          # s: the lowering, settling included, takes at most this (2..6: the whole exit is 8 s,
                                # dora SIGTERMs the node 10 s after its STOP); a larger lift is lowered part way
