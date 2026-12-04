@@ -164,7 +164,8 @@ What it does:
   as still, the disable removed the damping and **the arm dropped**. Now a still arm that is not at rest is left
   damping: `[b601_rs] WARNING: arm still but not at rest on its stops (joint2 ..., joint3 ...); motors left
   damping (kp 0), not disabled`, last line `[b601_rs] WARNING: arm not at rest on its stops: motors left damping
-  (kp 0), not disabled — support the arm, lower it onto its stops, then cut the 48 V`. **If the arm is still
+  (kp 0), not disabled — support the arm, lower it onto its stops, then cut the 48 V`
+  (lower it by hand: joints 2 and 3 onto their stops, and turn the wrist pitch, joint 4, down to about 0). **If the arm is still
   sinking after 8 s** (or no feedback came during them) **the motors are not disabled**: they are left with the
   damp frame (a RobStride motor keeps executing its last MIT frame, so it keeps braking; disabling would drop the
   arm), and the node prints `[b601_rs] WARNING: arm still sinking after 8 s; motors left damping (kp 0) — support
@@ -296,7 +297,8 @@ Rules for every step:
 
 - A person stands at the arm with a hand on the 48 V switch. **Each run starts only when that person says go.**
   The command, what to expect and when to cut the 48 V are agreed before each powered run.
-- Start every powered step with joints 2 and 3 resting on their hard stops (about -0.022). Joint 1 and the wrist
+- Start every powered step with joints 2 and 3 resting on their hard stops (about -0.022) and joint 4 within
+  0.05 rad of 0 (where it hangs; the exit turns it to 0 under power otherwise, even in P6 and A7). Joint 1 and the wrist
   (joints 4-6) may be wherever the previous step left them (see P7). Run every command in the prepared shell (see
   Setup; the check command prints nothing), from the repository root unless it says `cd dataflows`.
 - **Cut the 48 V at once** on:

@@ -969,4 +969,17 @@ def test_the_lowering_reports_its_largest_error(capsys):
     bus, arm, clock = make(start_joints=LIFTED)
     arm.start(enable=True)
     assert arm.close(lower=True) == "disabled"
-    assert "largest error 0.000 rad, block limit 0.08" in capsys.readouterr().out
+    assert "closest to its block limit: joint1 0.000 of 0.15 rad" in capsys.readouterr().out
+
+
+def test_the_block_limit_is_the_same_pressing_torque_per_joint():
+    bus, arm, clock = make()
+    assert list(arm._block_err) == pytest.approx([0.15, 0.08, 0.08, 0.15, 0.15, 0.15])  # kp 50 / 150 / 150 / 50...
+
+
+def test_a_rest_pose_outside_the_limits_is_refused():
+    from dataclasses import replace
+
+    hw = replace(HW, rest_positions=(0.0, 0.0, -2.0))  # joint4 below its lower limit -1.39
+    with pytest.raises(ValueError, match="rest_pose outside the joint limits: joint4"):
+        ArmController(FakeBus(hw, START), hw, LOWER, UPPER, VMAX)

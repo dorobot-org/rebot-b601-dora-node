@@ -43,7 +43,9 @@ MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods 
 MIN_JERK_PEAK = 1.875  # peak speed of a minimum-jerk move = this * distance / duration
 EXIT_TOTAL_S = 8.0  # the whole exit (lowering + damping) takes at most this (dora SIGTERMs 10 s after its STOP)
 EXIT_SETTLE_S = 1.0  # after the lowering's ramp, the arm gets at most this to reach rest (within exit_lower_max_s)
-EXIT_BLOCK_ERROR = 0.08  # rad: a joint this far from its command during the lowering ...
+EXIT_BLOCK_ERROR = 0.08  # rad: a joint this far from its command during the lowering (at kp 150; scaled per joint
+EXIT_BLOCK_TORQUE = 12.0  # to this kp * error, at most EXIT_BLOCK_ERROR_MAX: kp 50 -> 0.15 rad) ...
+EXIT_BLOCK_ERROR_MAX = 0.15
 EXIT_BLOCK_S = 0.2  # ... for this long: the arm is blocked (a hand under it?): stop lowering, damp
 UNTRUSTED_BELOW = 0.1  # rad: a rest joint reading more than this below its lower limit is not trusted as at rest
 FF_RAMP_S = 0.3  # the gravity feedforward ramps from 0 to full over this time, from the first track
@@ -84,6 +86,12 @@ class ArmController:
         self.period = 1.0 / hw.control_hz
         self._rest_idx = [hw.joints.index(j) for j in hw.rest_joints]
         self._rest_q = dict(zip(self._rest_idx, hw.rest_positions))
+        bad = [hw.motors[i].joint for i, r in self._rest_q.items() if not self.lower[i] <= r <= self.upper[i]]
+        if bad:
+            raise ValueError(f"rest_pose outside the joint limits: {', '.join(bad)}")
+        # the block limit of the exit lowering, per joint: the same pressing torque (kp * error) for every joint
+        self._block_err = np.array([min(max(EXIT_BLOCK_ERROR, EXIT_BLOCK_TORQUE / m.kp), EXIT_BLOCK_ERROR_MAX)
+                                    if m.kp > 0 else EXIT_BLOCK_ERROR_MAX for m in hw.motors])
         self.enabled = False
         self.enable_attempted = False
         self.q = np.zeros(n)
@@ -320,7 +328,7 @@ class ArmController:
         say(f"[b601_rs] lowering the arm onto its stops ({self._rest_report()}, {dur:.1f} s{part})", err=False)
         block_ticks = max(1, int(round(EXIT_BLOCK_S * hw.control_hz)))
         blocked = 0
-        worst_err = 0.0  # the largest command - position error of the lowering (the block detector's margin)
+        worst_share, worst_err, worst_joint = 0.0, 0.0, 0  # closest to its block limit (the detector's margin)
         t0 = self.clock()
         try:
             while True:
@@ -334,16 +342,19 @@ class ArmController:
                     say(f"[b601_rs] WARNING: lowering on exit stopped: {fault} ({self.fault_detail}); damping")
                     return False
                 err = np.abs(self.cmd - self.q)
-                worst = int(np.argmax(err))
-                worst_err = max(worst_err, float(err[worst]))
-                blocked = blocked + 1 if err[worst] > EXIT_BLOCK_ERROR else 0
+                share = err / self._block_err  # 1.0: at its block limit
+                worst = int(np.argmax(share))
+                if share[worst] > worst_share:
+                    worst_share, worst_err, worst_joint = float(share[worst]), float(err[worst]), worst
+                blocked = blocked + 1 if share[worst] > 1.0 else 0
                 if blocked >= block_ticks:
                     say(f"[b601_rs] WARNING: lowering on exit stopped: the arm does not follow "
                         f"({hw.motors[worst].joint} {err[worst]:.3f} rad from its command: blocked?); damping")
                     return False
                 if s >= 1.0 and (self.at_rest() or self.clock() - t0 >= dur + EXIT_SETTLE_S):
-                    say(f"[b601_rs] lowered in {self.clock() - t0:.1f} s ({self._rest_report()}; largest error "
-                        f"{worst_err:.3f} rad, block limit {EXIT_BLOCK_ERROR})", err=False)
+                    say(f"[b601_rs] lowered in {self.clock() - t0:.1f} s ({self._rest_report()}; closest to its block "
+                        f"limit: {hw.motors[worst_joint].joint} {worst_err:.3f} of {self._block_err[worst_joint]:.2f} "
+                        f"rad)", err=False)
                     if not self.at_rest():
                         say(f"[b601_rs] WARNING: lowering on exit ended with the arm not at rest "
                             f"({self._rest_report()}); damping")
