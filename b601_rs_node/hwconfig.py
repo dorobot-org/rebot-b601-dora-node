@@ -66,6 +66,9 @@ def load_hw_config(path: Path) -> HwConfig:
         motors.append(MotorCfg(m["joint"], int(m["can_id"]), int(m["feedback_id"]), str(m["model"]),
                                float(m["kp"]), float(m["kd"]), float(m["max_gravity_torque"]),
                                float(m["direction"]), float(m["offset"])))
+    for key, lo, hi in (("rest_tolerance", 0.0, 0.2), ("exit_lower_speed", 0.05, 1.0), ("exit_lower_max_s", 2.0, 6.0)):
+        if not lo <= float(data[key]) <= hi:  # exit_lower_max_s: the exit (8 s) keeps >= 2 s of damping
+            raise ValueError(f"{path}: {key} {data[key]} outside [{lo}, {hi}]")
     joints = [m.joint for m in motors]
     rest = tuple(str(j) for j in data["rest_joints"])
     if not rest or any(j not in joints for j in rest):

@@ -41,6 +41,11 @@ from b601_rs_node.console import say
 FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
 MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods (a missed tick + jitter)
 MIN_JERK_PEAK = 1.875  # peak speed of a minimum-jerk move = this * distance / duration
+EXIT_TOTAL_S = 8.0  # the whole exit (lowering + damping) takes at most this (dora SIGTERMs 10 s after its STOP)
+EXIT_SETTLE_S = 1.0  # after the lowering's ramp, the arm gets at most this to reach rest (within exit_lower_max_s)
+EXIT_BLOCK_ERROR = 0.08  # rad: a joint this far from its command during the lowering ...
+EXIT_BLOCK_S = 0.2  # ... for this long: the arm is blocked (a hand under it?): stop lowering, damp
+UNTRUSTED_BELOW = 0.1  # rad: a rest joint reading more than this below its lower limit is not trusted as at rest
 FF_RAMP_S = 0.3  # the gravity feedforward ramps from 0 to full over this time, from the first track
 KINDS = ("hold", "track", "estop", "damp", "none")
 # close()'s outcome -> (line for the operator, goes to stderr)
@@ -169,9 +174,16 @@ class ArmController:
         self._stale[:] = 0
         self.cmd = self.q.copy()
 
+    @property
+    def mode(self) -> str:
+        """The last kind driven (``hold``, ``track``, ``estop``, ``damp``, ``none``)."""
+        return self._mode
+
     def at_rest(self) -> bool:
-        """Every rest joint (``hw.rest_joints``) within ``hw.rest_tolerance`` above its lower limit (or below it)."""
-        return all(self.q[i] <= self.lower[i] + self.hw.rest_tolerance for i in self._rest_idx)
+        """Every rest joint (``hw.rest_joints``) at most ``hw.rest_tolerance`` above its lower limit, and at most
+        ``UNTRUSTED_BELOW`` below it (the stops are 0.022 below; further below is a wrong reading, not rest)."""
+        return all(self.lower[i] - UNTRUSTED_BELOW <= self.q[i] <= self.lower[i] + self.hw.rest_tolerance
+                   for i in self._rest_idx)
 
     def _rest_report(self) -> str:
         return ", ".join(f"{self.hw.motors[i].joint} {self.q[i]:+.3f}" for i in self._rest_idx)
@@ -203,7 +215,8 @@ class ArmController:
                 t0 = self.clock()
                 if lower and not self.at_rest():
                     self.exit_lower()
-                if not self.exit_damp(max_s=max(2.0, 8.0 - (self.clock() - t0))):
+                # the lowering takes at most exit_lower_max_s (<= EXIT_TOTAL_S - 2, hwconfig): >= 2 s of damping
+                if not self.exit_damp(max_s=max(2.0, EXIT_TOTAL_S - (self.clock() - t0))):
                     left = "damp_failed" if self.exit_error is not None else "damping"
                 elif not self.at_rest():
                     left = "not_at_rest"
@@ -250,22 +263,47 @@ class ArmController:
         return "not_disabled" if sent is False else "disabled"
 
     def exit_lower(self) -> bool:
-        """Lower the rest joints under power (kp, gravity feedforward) to their lower limit, the other joints holding
-        their command: a straight line in joint space, minimum-jerk in time, peak speed ``hw.exit_lower_speed``,
-        at most ``hw.exit_lower_max_s`` (then faster, within the description's velocity). A rest joint is never
-        raised. Returns True when the arm is at rest. Stops at once, returning False, on a hardware fault from
-        ``read`` (``link_lost``, ``tracking_error`` - e.g. the arm is blocked -, ``over_temperature``) or a bus
-        error (reported); ``close`` then damps. An interrupt is raised (``close`` damps and leaves damping)."""
+        """Lower the rest joints under power (kp, gravity feedforward) toward their lower limit, the other joints
+        holding: a straight line in joint space, minimum-jerk in time, peak speed ``hw.exit_lower_speed``, the
+        whole lowering (with up to 1 s for the arm to settle) within ``hw.exit_lower_max_s``. A lift too large for
+        that is lowered only part of the way (the arm is then left damping, not at rest). Returns True when the
+        arm is at rest.
+
+        It starts from a command at rest, never carrying on a motion: while tracking, the command stops where it is
+        (a step, as the contract's stop), its velocity dropped; after damping (a released hardware fault) the
+        command is stale and the lowering starts from the measured position. A rest joint never goes above where
+        it is measured or commanded, and is never raised.
+
+        Stops at once, returning False (``close`` then damps), on a hardware fault from ``read`` (``link_lost``,
+        ``tracking_error``, ``over_temperature``), on the arm not following (any joint more than
+        ``EXIT_BLOCK_ERROR`` from its command for ``EXIT_BLOCK_S``: blocked, e.g. by a hand), or on a bus error
+        (reported). An interrupt is raised (``close`` damps and leaves damping)."""
         hw = self.hw
-        start = self.cmd.copy() if self.cmd is not None else self.q.copy()
+        active = self._mode in ("hold", "track", "estop") and self.cmd is not None
+        start = self.cmd.copy() if active else self.q.copy()
+        for i in self._rest_idx:
+            start[i] = min(start[i], self.q[i])
+        self.cmd = start.copy()  # the command at rest from here on: no velocity carried into the lowering
+        self._w[:] = 0.0
+        self._s_dot[:] = 0.0
+        self._s_prev = None
+        self._mode = "hold"
         goal = start.copy()
         for i in self._rest_idx:
             goal[i] = min(start[i], self.lower[i])
         dist = float(np.max(np.abs(goal - start)))
         if dist <= 0.0:
             return self.at_rest()
-        dur = min(max(MIN_JERK_PEAK * dist / hw.exit_lower_speed, 1.0), hw.exit_lower_max_s)
-        say(f"[b601_rs] lowering the arm onto its stops ({self._rest_report()}, {dur:.1f} s)", err=False)
+        reach = hw.exit_lower_speed * (hw.exit_lower_max_s - EXIT_SETTLE_S) / MIN_JERK_PEAK
+        part = ""
+        if dist > reach:  # at the peak speed the budget lowers this much: lower only part of the way
+            goal = start + (goal - start) * (reach / dist)
+            part = f", only {reach:.2f} rad of it: the arm stays lifted"
+            dist = reach
+        dur = max(MIN_JERK_PEAK * dist / hw.exit_lower_speed, 1.0)
+        say(f"[b601_rs] lowering the arm onto its stops ({self._rest_report()}, {dur:.1f} s{part})", err=False)
+        block_ticks = max(1, int(round(EXIT_BLOCK_S * hw.control_hz)))
+        blocked = 0
         t0 = self.clock()
         try:
             while True:
@@ -278,7 +316,14 @@ class ArmController:
                 if fault is not None:
                     say(f"[b601_rs] WARNING: lowering on exit stopped: {fault} ({self.fault_detail}); damping")
                     return False
-                if s >= 1.0 and (self.at_rest() or self.clock() - t0 >= dur + 1.0):
+                err = np.abs(self.cmd - self.q)
+                worst = int(np.argmax(err))
+                blocked = blocked + 1 if err[worst] > EXIT_BLOCK_ERROR else 0
+                if blocked >= block_ticks:
+                    say(f"[b601_rs] WARNING: lowering on exit stopped: the arm does not follow "
+                        f"({hw.motors[worst].joint} {err[worst]:.3f} rad from its command: blocked?); damping")
+                    return False
+                if s >= 1.0 and (self.at_rest() or self.clock() - t0 >= dur + EXIT_SETTLE_S):
                     if not self.at_rest():
                         say(f"[b601_rs] WARNING: lowering on exit ended with the arm not at rest "
                             f"({self._rest_report()}); damping")

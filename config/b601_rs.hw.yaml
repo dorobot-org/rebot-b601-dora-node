@@ -26,7 +26,8 @@ max_temperature_c: 70.0       # a motor's MOS temperature above this -> latched 
 rest_joints: [joint2, joint3]  # unpowered these fall onto their hard stops (about -0.022, just below the limit 0)
 rest_tolerance: 0.05           # rad: at rest = at most this above the lower limit
 exit_lower_speed: 0.3          # rad/s: peak speed of the powered lowering (minimum-jerk, straight in joint space)
-exit_lower_max_s: 6.0          # s: the lowering takes at most this (dora SIGTERMs the node 10 s after its STOP)
+exit_lower_max_s: 6.0          # s: the lowering, settling included, takes at most this (2..6: the whole exit is 8 s,
+                               # dora SIGTERMs the node 10 s after its STOP); a larger lift is lowered part way
 limit_tolerance: 0.03          # rad: a tracking target this close outside a joint limit is clipped to it, further out
                                # raises; the contract core refuses any setpoint outside the limits before that. Holds
                                # are not clipped: joints 2/3 rest on their stops at about -0.022, below the lower

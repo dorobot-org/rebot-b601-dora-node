@@ -10,7 +10,7 @@ import pytest
 from conftest import FakeClock, hw_variant
 
 from b601_rs_node.bus import FakeBus
-from b601_rs_node.controller import FF_RAMP_S, ArmController
+from b601_rs_node.controller import EXIT_BLOCK_S, EXIT_TOTAL_S, FF_RAMP_S, ArmController
 from b601_rs_node.hwconfig import load_hw_config
 
 from conftest import REPO
@@ -337,7 +337,7 @@ def test_unknown_kind_is_an_error():
 
 # a little above the rest pose: joint2 reaches rest (within rest_tolerance of its lower limit 0) while sinking,
 # so these tests are about stillness; a lifted arm that never reaches rest is tested further below
-SINK_START = (0.0, 0.1, 0.0, 0.0, 0.0, 0.0)
+SINK_START = (0.0, 0.2, 0.0, 0.0, 0.0, 0.0)
 
 
 class SinkingBus(FakeBus):
@@ -473,7 +473,7 @@ def test_exit_with_link_lost_damps_the_full_max_s():
 
 def test_exit_judges_stillness_again_once_feedback_is_back():
     # frozen until 3.0 s (the arm came to rest at 1.0 s, unseen); then 0.5 s of fresh, still samples
-    bus, arm, clock = make_frozen(until=1.0, back=3.0)
+    bus, arm, clock = make_frozen(until=1.6, back=3.0)
     assert arm.close() == "disabled"
     assert 3.5 - DT <= bus.disabled_at <= 3.5 + 3 * DT
 
@@ -797,13 +797,30 @@ def test_exit_lowering_never_raises_a_rest_joint():
     assert j3 and max(j3) <= -0.022 + 1e-12
 
 
-def test_exit_lowering_takes_at_most_exit_lower_max_s():
-    start = (0.0, 2.9, 3.1, 0.0, 0.0, 0.0)  # far up: faster than exit_lower_speed, within the cap
+def test_a_lift_too_large_for_the_budget_is_lowered_part_way_at_the_peak_speed(capsys):
+    start = (0.0, 2.9, 3.1, 0.0, 0.0, 0.0)  # far up: 0.3 rad/s within exit_lower_max_s does not reach the stops
     bus, arm, clock = make(start_joints=start)
     arm.start(enable=True)
     n = len(bus.commands)
-    assert arm.close(lower=True) == "disabled"
-    assert len(lowering_frames(bus, n)) / 6 * DT <= HW.exit_lower_max_s + 1.0 + 2 * DT
+    assert arm.close(lower=True) == "not_at_rest"  # left damping, lifted: never disabled
+    assert bus.disable_calls == 0
+    frames = lowering_frames(bus, n)
+    assert len(frames) / 6 * DT <= HW.exit_lower_max_s + 2 * DT
+    for j in ("joint2", "joint3"):
+        xs = [c[1] for c in frames if c[0] == j]
+        assert max(abs(b - a) / DT for a, b in zip(xs, xs[1:])) <= HW.exit_lower_speed * 1.05
+    assert "only 0.80 rad of it: the arm stays lifted" in capsys.readouterr().out
+
+
+def test_the_whole_exit_takes_at_most_exit_total_s():
+    # worst case: a lowering that ends not at rest (part way), then an arm that never goes still while damped
+    clock = FakeClock()
+    bus = SinkingBus(HW, (0.0, 2.9, 3.1, 0.0, 0.0, 0.0), clock, until=1e9)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=True)
+    assert arm.close(lower=True) == "damping"
+    assert clock() <= EXIT_TOTAL_S + 3 * DT
+    assert bus.disabled_at is None
 
 
 def test_exit_lowering_stops_on_a_blocked_joint_and_leaves_damping(capsys):
@@ -815,7 +832,7 @@ def test_exit_lowering_stops_on_a_blocked_joint_and_leaves_damping(capsys):
     assert arm.close(lower=True) == "not_at_rest"
     assert bus.disable_calls == 0 and bus.enabled is True
     assert all(bus.last_kp(j) == 0.0 for j in HW.joints)  # every motor ends on the damp frame
-    assert "lowering on exit stopped: tracking_error:joint2" in capsys.readouterr().err
+    assert "lowering on exit stopped: the arm does not follow (joint2" in capsys.readouterr().err
 
 
 def test_exit_lowering_stops_on_a_bus_error_and_never_disables_a_lifted_arm(capsys):
@@ -853,3 +870,76 @@ def test_interrupt_while_lowering_leaves_damping():
         arm.close(lower=True)
     assert bus.disable_calls == 0 and bus.enabled is True
     assert all(bus.last_kp(j) == 0.0 for j in HW.joints)
+
+
+class FloorBus(FakeBus):
+    """joint2 cannot go below `floor` (a hand, or something, under the arm)."""
+
+    def __init__(self, hw, start_joints, floor):
+        super().__init__(hw, start_joints)
+        self.floor = floor
+
+    def poll(self):
+        super().poll()
+        self.pos["joint2"] = max(self.pos["joint2"], self.cfg["joint2"].to_motor(self.floor))
+
+
+def test_a_blocked_lowering_stops_within_exit_block_s(capsys):
+    # review I3: blocked 0.2 rad above its stop (below max_tracking_error) the arm used to be pressed for seconds
+    bus = FloorBus(HW, LIFTED, floor=0.2)
+    _, arm, clock = make(bus=bus)
+    arm.start(enable=True)
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "not_at_rest"
+    pressing = [c for c in lowering_frames(bus, n) if c[0] == "joint2" and c[1] < 0.2 - 0.02]
+    assert len(pressing) * DT <= EXIT_BLOCK_S + 0.3  # pressed below the obstacle only briefly
+    assert "the arm does not follow (joint2" in capsys.readouterr().err
+
+
+def test_exit_during_motion_stops_the_command_and_never_raises_or_returns():
+    # review I1: the lowering used to carry the motion on (+0.24 rad), then swing back; joints 2/3 rose first
+    bus, arm, clock = make(start_joints=REST)
+    arm.start(enable=True)
+    target = np.array([1.5, 1.5, 1.5, 1.4, 1.4, 1.4])
+    t = 0.0
+    for _ in range(40):  # mid-move, at speed
+        arm.drive("track", target, t)
+        arm.read(t)
+        t += DT
+    clock.t = t
+    at_exit = arm.cmd.copy()
+    assert np.all(np.abs(arm._w) > 0.1)  # moving
+    n = len(bus.commands)
+    arm.close(lower=True)
+    frames = lowering_frames(bus, n)
+    for k, j in enumerate(HW.joints):
+        xs = [c[1] for c in frames if c[0] == j]
+        if j in HW.rest_joints:
+            assert max(xs) <= at_exit[k] + 1e-9  # never above where it was at the exit
+        else:
+            assert xs == pytest.approx([at_exit[k]] * len(xs))  # stopped where the command was: no overshoot
+
+
+def test_exit_after_damping_starts_from_the_measured_position():
+    # review I2: after a released hardware fault (damped, the arm sank) the command is stale, far above the arm
+    bus, arm, clock = make(start_joints=LIFTED)
+    arm.start(enable=True)
+    arm.drive("damp", None, 0.0)
+    sunk = (0.80, 0.30, 0.34, 0.40, -0.45, 0.75)  # every joint away from its stale command
+    for j, q in zip(HW.joints, sunk):
+        bus.move_by_hand(j, q)
+    arm.read(DT)
+    n = len(bus.commands)
+    arm.exit_lower()
+    frames = lowering_frames(bus, n)
+    for k, j in enumerate(HW.joints):
+        xs = [c[1] for c in frames if c[0] == j]
+        assert max(abs(x - sunk[k]) for x in xs) <= 0.0 + 1e-9 or j in HW.rest_joints, f"{j} jumped toward the stale command"
+        assert max(xs) <= sunk[k] + 1e-9, f"{j} rose toward the stale command"
+
+
+def test_a_reading_far_below_the_limit_is_not_at_rest():
+    bus, arm, clock = make(start_joints=(0.0, -0.5, -0.022, 0.0, 0.0, 0.0))  # a wrong mapping, not rest
+    arm.start(enable=True)
+    assert not arm.at_rest()
+    assert arm.close() == "not_at_rest"

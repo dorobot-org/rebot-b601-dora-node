@@ -5,8 +5,8 @@ POWERS THE MOTORS. The arm should not move on its own: the hold target is the po
 It prints the tracking error while holding (the largest is the number to look at); a hardware fault (link lost,
 over temperature, tracking error) ends the hold. Then the motors get damping only (kp 0), so the arm sinks slowly
 under gravity, and it prints how far each joint sank. On exit it keeps damping until the arm is still (at most
-8 s), then disables the motors (the arm is unpowered: support it, or start from the rest pose); if the arm is
-still sinking after 8 s the motors are left damping (kp 0): support the arm and cut the 48 V once it rests.
+8 s), then disables the motors only if joints 2 and 3 rest on their stops (no powered lowering here); a lifted arm
+(still or sinking) is left damping (kp 0): support the arm, lower it onto its stops, cut the 48 V.
 
 Usage: python tools/hold.py [--hold 5] [--damp 2]   (needs can0 up, see README)
 """
@@ -89,7 +89,7 @@ def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_li
         out(f"damped {damp_s} s: moved {np.round(sink, 4).tolist()} rad")
         return {"start": start, "hold_max_error": worst, "sink": sink, "fault": fault}
     finally:
-        out(EXIT_LINES[arm.close()][0])  # damps until still (at most 8 s), then disables; else leaves damping
+        out(EXIT_LINES[arm.close()][0])  # damps until still (at most 8 s), disables only at rest; else leaves damping
 
 
 def main(argv=None):

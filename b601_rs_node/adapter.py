@@ -96,7 +96,8 @@ class B601Adapter:
         """On exit, may the arm be lowered under power (``ArmController.close(lower=True)``)? Only with nothing
         latched: after an estop the operator stopped the arm (it may be blocked), after a hardware fault the
         measurement or the control is not to be trusted; then the arm is only damped."""
-        return not self.core.latched and not self._hw_fault and self._read_fault is None
+        return (not self.core.latched and not self._hw_fault and self._read_fault is None
+                and self.arm.mode != "damp")  # damping: a hardware fault was just released, no hold yet
 
     def on_upstream_lost(self, port: str, now: float) -> None:
         self.core.on_upstream_lost(port, now)

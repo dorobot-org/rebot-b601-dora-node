@@ -489,3 +489,31 @@ def test_exit_may_not_lower_after_a_hardware_fault():
         ad.tick(clock())
         clock.sleep(PERIOD)
     assert not ad.exit_may_lower()
+
+
+def test_exit_may_not_lower_right_after_a_hardware_fault_release():
+    # review I2: released, but no tick yet: the arm is still damped and its command stale
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.temps["joint3"] = 90.0
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    bus.temps["joint3"] = 30.0
+    ad.tick(clock())  # damped, the fault gone
+    clock.sleep(PERIOD)
+    ad.on_release("r1", clock())
+    assert not ad.core.latched
+    assert not ad.exit_may_lower()  # arm.mode is still "damp"
+    ad.tick(clock())
+    assert ad.exit_may_lower()  # holding again
+
+
+def test_exit_may_not_lower_with_a_read_fault_not_yet_latched(monkeypatch):
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.temps["joint3"] = 90.0
+    monkeypatch.setattr(ad.core, "on_fault", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("core broke")))
+    with pytest.raises(RuntimeError):
+        ad.tick(clock())
+    assert not ad.core.latched
+    assert not ad.exit_may_lower()

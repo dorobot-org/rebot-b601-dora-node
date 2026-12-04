@@ -197,6 +197,7 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
     arm, enable = build_controller(env, desc)
     ports: Optional[ContractPorts] = None
     adapter: Optional[B601Adapter] = None
+    ended = False  # the event loop ended normally (STOP or no more events), not by an exception or interrupt
     try:
         chain = desc.chains[0].name
         adapter = B601Adapter(arm, make_core(desc), chain, enable, wall=wall)
@@ -209,10 +210,12 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
         for event in node:
             if not ports.handle(event):
                 break
+        ended = True
     finally:
         try:
             # if the motors were enabled: damp until still (at most 8 s), then disable; not still: leave damping
-            outcome = arm.close(lower=adapter is not None and adapter.exit_may_lower())
+            # an exception or interrupt in the loop: the control is not to be trusted, damp only (no lowering)
+            outcome = arm.close(lower=ended and adapter is not None and adapter.exit_may_lower())
         except BaseException:
             say("[b601_rs] ERROR: closing the arm failed: the motors may still be enabled (cut the 48 V)")
             raise

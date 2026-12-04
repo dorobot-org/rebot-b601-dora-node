@@ -430,3 +430,23 @@ def test_exit_after_an_estop_does_not_lower_and_never_disables_a_lifted_arm(monk
     assert "lowering the arm" not in captured.out
     assert "arm not at rest on its stops: motors left damping" in captured.err
     assert arm.bus.enabled is True and not arm.at_rest()
+
+
+def test_an_error_in_the_event_loop_does_not_lower(monkeypatch, capsys):
+    import b601_rs_node.node as node_mod
+
+    real = node_mod.ContractPorts.handle
+    calls = []
+
+    def handle(self, event):
+        calls.append(event)
+        if len(calls) == 4:
+            raise RuntimeError("bug")
+        return real(self, event)
+
+    monkeypatch.setattr(node_mod.ContractPorts, "handle", handle)
+    with pytest.raises(RuntimeError, match="bug"):
+        run_node(monkeypatch, [tick() for _ in range(6)], start=LIFTED)
+    captured = capsys.readouterr()
+    assert "lowering the arm" not in captured.out
+    assert "arm not at rest on its stops" in captured.err
