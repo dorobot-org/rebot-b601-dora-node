@@ -25,6 +25,10 @@ dora-moveit itself is not changed.
   `d484024`): **L1 PASS** with arrival tolerance 0.04 (`--set arrival_tolerance=0.04`), all eight scenarios in one
   run; full-size moves through the gate 5/5 within 0.0104 rad and the stop / estop / release probe PASS (P5-P8,
   [results](#p5-p8-results-2026-12-03)).
+- Manifest 1.1 (2026-12-04, dora-moveit `dd41976`): the flows are rendered from the manifest (the hand-written ones
+  they replace are compared in [`docs/render-comparison.md`](docs/render-comparison.md)); dora-moveit's
+  `run.py check` reaches **L2** (L0 static, L1 on the fake arm, L2 end to end in MuJoCo; see
+  [Conformance check](#conformance-check-l0-l2-manifest-11)). The migration ran nothing on the real arm.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -273,6 +277,16 @@ MUJOCO_HEADLESS=1 $CHECK --level 2 --work build/conformance/default
 # L1 with the real arm's arrival tolerance (the real adapter's `tolerances`; the judges use only --set)
 $CHECK --level 1 --set arrival_tolerance=0.04 --work build/conformance/l1-0.04
 ```
+
+Results (2026-12-04, this package at `2a6f3a3`, dora-moveit `dd41976`, dora 1.1.0; no hardware):
+
+| Run | Level | Notes |
+|---|---|---|
+| defaults, `--level 2` | **L2** | L0: all nine PASS (`static.core_untouched` PASS over the whole run). L1 on `b601_rs_fake`: **L1 PASS** (contract defaults, arrival 0.02): every check PASS, `A3.traj_arrival` SKIP (trajectory mode only). L2 on `b601_rs_sim`: all six PASS (no `--set`): boot still 0.0000 rad; home, safe and an offset reached within 0.0000 rad; stop confirmed in 0.04 s, then 0.0001 rad; estop refuses `go()`; release; dataflow exit 0, 18 s. Render ids: `b601_rs_real` e0b22428203b4d72, `b601_rs_real_full` e9839dcdbe772452, `b601_rs_fake` 927a5fc9bf19821b, `b601_rs_sim` 2226315f189f0731, `b601_rs_read` bd354a037963517f, `l2_b601_rs` 925969ddd6757934 |
+| `--set arrival_tolerance=0.04`, `--level 1` | **L1** | **L1 PASS (overridden: arrival_tolerance=0.04)**: every check PASS (`A3.follow` and `A6.release_explicit` judged at 0.04), `A3.traj_arrival` SKIP; L0 as above (the fake and sim renders take the 0.04: `b601_rs_fake` 68490f8cfb5dbcfb, `b601_rs_sim` 432b3721eaa58de8) |
+
+Render ids depend on the absolute paths and the interpreter of the machine that renders, so they identify these
+runs, not a flow in general (`render.json` next to each `.gen.yml`).
 
 ## Residual risks and operating notes
 

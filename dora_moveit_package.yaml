@@ -52,7 +52,8 @@ verified:
       moves through the safety gate 5/5 within 0.0104 rad; stop / estop / release probe PASS
     report: README.md#p5-p8-results-2026-12-03
   # note (manifest 1.1): the records above ran the hand-written dataflows this package had then; the rendered flows
-  # that replace them are compared with those in docs/render-comparison.md. Nothing has run on the real arm since.
+  # that replace them are compared with those in docs/render-comparison.md. The migration to 1.1 ran nothing on the
+  # real arm.
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
   adapters:
