@@ -1,5 +1,9 @@
-# Robot package for dora-moveit (dora-moveit docs/INTEGRATION.md, package manifest 1.0).
-manifest_version: "1.0"
+# Robot package for dora-moveit (dora-moveit docs/INTEGRATION.md, package manifest 1.1). The dataflows are not
+# hand-written: dora-moveit's renderer (tools/render/render.py) builds them from provides.adapters / apps / flows
+# below, with the core's backbone (arm_gate, planning_scene, planner, ik_solver, trajectory_executor) behind the
+# safety gate. README.md "Running" for the commands; docs/render-comparison.md for the check against the
+# hand-written flows they replace.
+manifest_version: "1.1"
 package: rebot-b601-rs-dora-node
 requires:
   arm_description: ">=1.0,<2"          # arms/b601_rs.arm.yaml uses the optional joint axis (in 1.0)
@@ -47,5 +51,60 @@ verified:
       real B601-RS: L1 PASS (overridden: arrival_tolerance=0.04), all eight scenarios in one run; full-size joint
       moves through the safety gate 5/5 within 0.0104 rad; stop / estop / release probe PASS
     report: README.md#p5-p8-results-2026-12-03
+  # note (manifest 1.1): the records above ran the hand-written dataflows this package had then; the rendered flows
+  # that replace them are compared with those in docs/render-comparison.md. Nothing has run on the real arm since.
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
+  adapters:
+    # B601_BUS and B601_ENABLE are pinned: every rendered flow writes both explicitly, so whatever the shell exports
+    # (dora hands the shell's environment to every node) cannot change the bus or power the motors. The node's own
+    # defaults are B601_BUS=motorbridge and motors off.
+    b601_rs_real:                   # the real arm (bring-up P3/P4, P8): POWERS THE MOTORS
+      arm: b601_rs
+      kind: real
+      mode: setpoint
+      path: nodes/b601_rs.py
+      env: {B601_BUS: motorbridge, B601_ENABLE: "1"}
+      pinned: [B601_BUS, B601_ENABLE]
+      inputs: {tick: dora/timer/millis/20}
+      tolerances: {arrival_tolerance: 0.04}   # P4/P8: the real arm lags 0.02-0.04 rad in the direction of travel
+    b601_rs_fake:                   # the node's own code on its fake bus (an ideal arm, no hardware); L1 runs on it
+      arm: b601_rs
+      kind: fake
+      mode: setpoint
+      path: nodes/b601_rs.py
+      env: {B601_BUS: fake, B601_ENABLE: "1"}
+      pinned: [B601_BUS, B601_ENABLE]
+      inputs: {tick: dora/timer/millis/20}
+    b601_rs_sim:                    # dora-mujoco in contract mode on the MuJoCo model of the arm (MUJOCO_HEADLESS=1 in
+      arm: b601_rs                  # the shell for no viewer)
+      kind: sim
+      mode: setpoint
+      module: dora_mujoco.main
+      model: build/b601_rs.xml      # not in git: built from the vendor URDF (README, "Simulation")
+      model_build: "python tools/build_sim.py <reBotArm_control_py>/urdf/00-arm-rs_asm-v3/urdf/00-arm-rs_asm-v3.urdf"
+      env: {MODEL_NAME: "@MODEL@", SIM_INITIAL_POSE: home}
+      inputs: {tick: dora/timer/millis/20}
+    b601_rs_read:                   # the real arm READ ONLY (bring-up P5): motors off, no command input wired
+      arm: b601_rs
+      kind: read
+      path: nodes/b601_rs.py
+      env: {B601_BUS: motorbridge, B601_ENABLE: "0"}
+      pinned: [B601_BUS, B601_ENABLE]
+      inputs: {tick: dora/timer/millis/20}
+  apps:
+    joint_moves:                    # home, a, b, c, home through MoveGroup; APP_PROBE=1 adds the stop/estop/release probe
+      path: apps/joint_moves.py
+      uses: [move_group]
+      vars:
+        APP_SCALE: {default: "1.0"}                # every target scaled toward home: 0.1 for P3
+        APP_ARRIVAL_TOLERANCE: {default: "0.02"}   # the app's own default (apps/joint_moves.py)
+        APP_PROBE: {default: "0", values: ["0", "1"]}
+    print_state: {path: apps/print_state.py}       # prints arm_joint_state and arm_status (P5)
+  fragments: {}
+  flows:
+    b601_rs_real:      {adapter: b601_rs_real, app: joint_moves, set: {APP_SCALE: "0.1", APP_ARRIVAL_TOLERANCE: "0.04"}}
+    b601_rs_real_full: {adapter: b601_rs_real, app: joint_moves, set: {APP_ARRIVAL_TOLERANCE: "0.04"}}
+    b601_rs_fake:      {adapter: b601_rs_fake, app: joint_moves}
+    b601_rs_sim:       {adapter: b601_rs_sim, app: joint_moves}
+    b601_rs_read:      {adapter: b601_rs_read, app: print_state, backbone: none}

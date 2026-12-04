@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prints what the arm node reports (bring-up P5, dataflows/b601_rs_read.yml): the measured joints from
+"""Prints what the arm node reports (bring-up P5, the manifest's b601_rs_read flow): the measured joints from
 ``arm_joint_state`` and ``enabled`` / ``estop`` / ``fault`` from ``arm_status``, one line every PRINT_PERIOD_S."""
 
 import time

@@ -2,16 +2,19 @@
 
 The reBot **B601-RS** arm (six RobStride motors on CAN) as a [dora-moveit](https://github.com/dora-rs/dora-moveit)
 robot package: its arm description, a dora node that drives the real arm as an adapter of dora-moveit's arm
-controller contract 1.0, a MuJoCo model built from the vendor URDF, and dataflows that run dora-moveit's own nodes
-against each of them. dora-moveit itself is not changed.
+controller contract 1.0, a MuJoCo model built from the vendor URDF, and the declarations (package manifest 1.1)
+from which dora-moveit's renderer builds the dataflows that run dora-moveit's own nodes against each of them.
+dora-moveit itself is not changed.
 
 | | |
 |---|---|
-| Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml): needs `arm_description >=1.0,<2`, `port_types >=2.0,<3`, `arm_controller_contract >=1.0,<2` |
+| Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml) (manifest 1.1): needs `arm_description >=1.0,<2`, `port_types >=2.0,<3`, `arm_controller_contract >=1.0,<2`; declares the adapters, apps and flows below |
 | Arm description | [`arms/b601_rs.arm.yaml`](arms/b601_rs.arm.yaml), generated from the vendor URDF |
 | Hardware config | [`config/b601_rs.hw.yaml`](config/b601_rs.hw.yaml): CAN channel, motor IDs and models, MIT gains, joint directions, fault thresholds |
 | Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py): a setpoint-mode adapter behind dora-moveit's safety gate `arm_gate` |
-| Dataflows | [`dataflows/`](dataflows/): `b601_rs_sim.yml` (MuJoCo), `b601_rs_fake.yml` (the node on an ideal fake arm), `b601_rs_read.yml` (the real arm, read only), `b601_rs_real.yml` and `b601_rs_real_full.yml` (the real arm, small and full moves) |
+| Dataflows | rendered, not hand-written (see [Running](#running)): the manifest's flows `b601_rs_sim` (MuJoCo), `b601_rs_fake` (the node on an ideal fake arm), `b601_rs_read` (the real arm, read only), `b601_rs_real` and `b601_rs_real_full` (the real arm, small and full moves). [`docs/render-comparison.md`](docs/render-comparison.md): the rendered flows against the hand-written ones they replace |
+| Adapters | `b601_rs_real`, `b601_rs_fake`, `b601_rs_read`: [`nodes/b601_rs.py`](nodes/b601_rs.py) with the bus and power in the manifest; `b601_rs_sim`: dora-mujoco (`python -m dora_mujoco.main`) on `build/b601_rs.xml` |
+| Apps | [`apps/joint_moves.py`](apps/joint_moves.py) (MoveGroup: home, three targets, home; `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`), [`apps/print_state.py`](apps/print_state.py) (read only) |
 
 **Status (2026-12-03).**
 
@@ -27,7 +30,8 @@ against each of them. dora-moveit itself is not changed.
 
 ## Setup
 
-Python 3.10+, a dora-moveit checkout at commit **d484024 or later** (arm controller contract 1.0; its executor
+Python 3.10+, a dora-moveit checkout with the dataflow renderer and package manifest 1.1 (`tools/render`,
+`tools/conformance/run.py check`; A3, from dd41976) and at commit **d484024 or later** (arm controller contract 1.0; its executor
 plans from the hard-stop rest pose (from 302acb1), its L1 judges an arm resting up to 0.05 rad past a limit, its
 L1 runner stops the adapter gracefully on Ctrl-C, SIGTERM or SIGHUP, and `--confirm-each` waits for Enter before
 every scenario: needed for the real-arm L1 steps), and a checkout of the vendor repository
@@ -54,8 +58,11 @@ env | grep -E '^(APP_|B601_|ARM_|EXEC_|ARRIVAL|SETPOINT|START_LIMIT|ROBOT_|IK_SO
 ```
 
 dora passes the shell's environment on to every node, so a variable left over from an earlier run (for example
-`APP_PROBE=1` or `B601_GRAVITY=0`) would change what the next flow does. Set such a variable only on the command
-line of the one run that needs it.
+`B601_GRAVITY=0` or `B601_FAKE_START`) would change what the next flow does. Set such a variable only on the
+command line of the one run that needs it. The rendered flows write every variable the manifest and dora-moveit
+declare (`B601_BUS`, `B601_ENABLE`, `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`, the executor's tolerances
+and scales, ...) into the node's env, and those win over the shell's: change them with `--set` when rendering, not
+by exporting them.
 
 `tools/urdf_to_description.py` regenerates the arm description (`tests/test_description.py` fails when the
 committed one is out of date). Joint limits are the URDF's intersected with the vendor's software limits; the
@@ -66,11 +73,23 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 In the prepared shell (see Setup):
 
 ```bash
-cd dataflows
-MUJOCO_HEADLESS=1 dora run b601_rs_sim.yml --stop-after 90s    # MuJoCo; drop MUJOCO_HEADLESS for the viewer
-dora run b601_rs_fake.yml --stop-after 90s                     # the real node's code, on a fake arm
-APP_PROBE=1 dora run b601_rs_fake.yml --stop-after 90s         # the same, plus the stop / estop / release probe
+# MuJoCo; drop MUJOCO_HEADLESS for the viewer
+python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_sim
+MUJOCO_HEADLESS=1 dora run build/ws/flows/b601_rs_sim/b601_rs_sim.gen.yml --stop-after 90s
+# the real node's code, on a fake arm
+python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_fake
+dora run build/ws/flows/b601_rs_fake/b601_rs_fake.gen.yml --stop-after 90s
+# the same, plus the stop / estop / release probe (its own workspace, so build/ws keeps the flow without it)
+python <dora-moveit>/tools/render/render.py --package . --workspace build/ws-probe --flow b601_rs_fake --set APP_PROBE=1
+dora run build/ws-probe/flows/b601_rs_fake/b601_rs_fake.gen.yml --stop-after 90s
 ```
+
+Every flow is rendered first, then run: `render.py` (dora-moveit's `tools/render`, its README) builds
+`<workspace>/flows/<flow>/<flow>.gen.yml` from this package's manifest and dora-moveit's own backbone, with absolute
+paths (it runs from any directory) and `# render id: <16 hex digits>` on its first line (`render.json` next to it
+records the dora-moveit and package commits). Render again after changing the manifest or updating dora-moveit;
+`build/` is not in git. `--set NAME=VALUE` sets an app variable the manifest declares (`APP_SCALE`,
+`APP_ARRIVAL_TOLERANCE`, `APP_PROBE`); anything else is refused.
 
 Both run `apps/joint_moves.py`: home, three joint targets, home, through dora-moveit's `MoveGroup`, printing the
 measured error of each. The executor reports a motion `succeeded` only after measured arrival within its
@@ -213,7 +232,7 @@ $L1 --adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.ya
 $L1 --adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.yaml --work build/l1-fake-hardstop \
     --env B601_BUS=fake --env B601_ENABLE=1 --env B601_FAKE_START=0,-0.022,-0.022,0,0,0
 # simulation (dora-mujoco in contract mode on build/b601_rs.xml): checks the description and the model
-MUJOCO_HEADLESS=1 $L1 --adapter nodes/mujoco_sim.py --mode setpoint --description arms/b601_rs.arm.yaml \
+MUJOCO_HEADLESS=1 $L1 --adapter "python -m dora_mujoco.main" --mode setpoint --description arms/b601_rs.arm.yaml \
     --work build/l1-sim --env MODEL_NAME=$PWD/build/b601_rs.xml --env SIM_INITIAL_POSE=home
 ```
 
@@ -230,13 +249,30 @@ stops again on d484024):
 | fake arm from the hard stops | **L1 PASS** (302acb1 and d484024) | as above; A7 "started past a limit (joint2 -0.0220, joint3 -0.0220), judged beyond that reading" (d484024 excuses at most 0.05 rad past a limit) |
 | simulation | **L1 PASS** | every check PASS (`A3.traj_arrival` SKIP); `A2.velocity_honest` judged dora-mujoco's reported velocities (893 moving samples within 0.5-2 x truth); A4 moved 0.24 rad toward the step; stop and estop confirmed after 0.03 s |
 
-Also from the hard stops, the fake dataflow with the probe (`APP_PROBE=1 B601_FAKE_START=0,-0.022,-0.022,0,0,0
-dora run b601_rs_fake.yml --stop-after 90s` in `dataflows/`): `done: 5/5 reached, worst error 0.0000 rad`,
+Also from the hard stops, the fake dataflow with the probe (then hand-written: `APP_PROBE=1
+B601_FAKE_START=0,-0.022,-0.022,0,0,0 dora run b601_rs_fake.yml --stop-after 90s`; now render it with
+`--set APP_PROBE=1` as in [Running](#running) and run it with `B601_FAKE_START=...` on the command line):
+`done: 5/5 reached, worst error 0.0000 rad`,
 `probe: PASS`, `back home True`, `motors disabled`.
 
 History: with dora-moveit 7cb5778 the same three runs gave fake PASS, simulation PASS and, from the hard stops,
 FAIL on `A7.limits_refused` alone (that A7 counted the rest reading below the limit as a violation), and the fake
 dataflow from the hard stops reached 0/5 (`waypoint_out_of_limits`). dora-moveit fixed both (9142b93, 0395f3e).
+
+### Conformance check, L0-L2 (manifest 1.1)
+
+dora-moveit's `run.py check` (`tools/conformance`, its README) checks the package as declared in the manifest:
+L0 static (manifest, description, adapters, apps, every flow rendered and its safety wiring, ports, the pinned
+`B601_BUS` / `B601_ENABLE` written into every flow), L1 as above on the manifest's `kind: fake` adapter
+(`b601_rs_fake`: `B601_BUS=fake`), L2 end to end in MuJoCo on the `kind: sim` adapter (`b601_rs_sim`) with
+dora-moveit's own L2 app. It runs neither real flow. Needs `build/b601_rs.xml` (Setup).
+
+```bash
+CHECK="python <dora-moveit>/tools/conformance/run.py check --package . --arm b601_rs --workspace build/ws"
+MUJOCO_HEADLESS=1 $CHECK --level 2 --work build/conformance/default
+# L1 with the real arm's arrival tolerance (the real adapter's `tolerances`; the judges use only --set)
+$CHECK --level 1 --set arrival_tolerance=0.04 --work build/conformance/l1-0.04
+```
 
 ## Residual risks and operating notes
 
@@ -287,8 +323,10 @@ dataflow from the hard stops reached 0/5 (`waypoint_out_of_limits`). dora-moveit
   `B601_HW_CONFIG`, `ARM_TRUTH_LOG`, `ARRIVAL_TOLERANCE`, `EXEC_VELOCITY_SCALE`, `SETPOINT_EXPIRY_S`,
   `IK_SOLVER_TYPE`, ... left in the shell change what a real flow does (the check pattern covers every variable
   this package and dora-moveit's nodes in these flows read, other than dora's own). Run
-  the check command of Setup before every real-arm step. `b601_rs_read.yml` sets `B601_ENABLE: "0"` itself, so
-  an exported `B601_ENABLE=1` cannot power the motors there.
+  the check command of Setup before every real-arm step. The rendered `b601_rs_read` flow writes
+  `B601_ENABLE: "0"` itself (the manifest pins `B601_BUS` and `B601_ENABLE` on every B601 adapter), so an exported
+  `B601_ENABLE=1` cannot power the motors there; the variables the manifest does not declare (`B601_GRAVITY`,
+  `B601_HW_CONFIG`, `ARM_TRUTH_LOG`, ...) still pass from the shell.
 - **Arrival tolerance 0.04 rad on the real arm** (P4: base and wrist roll at kp 50 stop 0.03-0.04 short, static
   friction): the real flows set `ARRIVAL_TOLERANCE` and `APP_ARRIVAL_TOLERANCE` to 0.04, and L1 on the real arm
   runs with `--set arrival_tolerance=0.04`. The fake arm and the simulation use the contract's default 0.02.
@@ -305,7 +343,7 @@ Rules for every step:
 - Start every powered step with joints 2 and 3 resting on their hard stops (about -0.022) and joint 4 within
   0.05 rad of 0 (where it hangs; the exit turns it to 0 under power otherwise, even in P6 and A7). Joint 1 and the wrist
   (joints 4-6) may be wherever the previous step left them (see P7). Run every command in the prepared shell (see
-  Setup; the check command prints nothing), from the repository root unless it says `cd dataflows`.
+  Setup; the check command prints nothing), from the repository root.
 - **Cut the 48 V at once** on:
   - motion larger than described for the step: a joint travelling clearly more than the magnitudes in the P7
     table, or any motion in P5, P6 or A7;
@@ -353,14 +391,16 @@ sudo ip link set can0 type can bitrate 1000000 && sudo ip link set can0 up
 P1-P4 ran on 2026-12-02. The P1 and P2 tools use the hardware layer directly and still work as written (`hold.py`
 now also leaves an arm that is still sinking after 8 s damping, like the node). P3 and P4 ran on the node before
 the contract (ports `joint_commands` / `joint_positions`); their dataflows now run the contract node. Of the two,
-only `b601_rs_real_full.yml` (P4's) is run again, in P8.
+only `b601_rs_real_full` (P4's) is run again, in P8. The commands render the flow, then run it (see
+[Running](#running)); P1-P8 ran the hand-written flows this package had then, which render the same
+([`docs/render-comparison.md`](docs/render-comparison.md)).
 
 | Step | Powers motors | Command | Pass when | Result |
 |---|---|---|---|---|
 | P1 read | no | `python tools/read_state.py --seconds 60`, then `python tools/pose_check.py` | All six answer; the angles at rest are near 0. Then pose the arm by hand (every joint away from zero; hold it, joints 2 and 3 fall back unpowered) and run `pose_check.py`: the model rendered at the angles read (`build/p1/pose_check.png`) must look like the arm. A joint bent the other way: flip its `direction` | all six answer; motor -> joint mapping = the vendor's (directions +1, offsets 0), checked by picture |
 | P2 hold | yes | `python tools/hold.py --hold 5 --damp 2` (lifted: add `--min-lift 0.3 --wait-lift 60`) | No motion when enabling; hold error under 0.02 rad; no fault while holding; the damped sink is slow | at rest: error 0.0088 rad; lifted (shoulder 0.72, elbow 0.61): 0.021 rad; damped sink ~0.1 rad/s. Since bc51fc4 `hold.py` disables only at rest: a lifted run ends `arm not at rest on its stops` (support, lower by hand, cut the 48 V) |
-| P3 small moves | yes | `cd dataflows && dora run b601_rs_real.yml` (`APP_SCALE` 0.1) | `5/5 reached`, no estop | pre-contract node: 5/5 within 0.02 rad (worst 0.016) |
-| P4 full moves | yes | `cd dataflows && dora run b601_rs_real_full.yml` (`APP_SCALE` 1.0) | `5/5 reached`, no estop | pre-contract node: all five executed, no fault or estop, 35 C max; arrival within **0.04 rad**, lag in the direction of travel (0.02 not met: base and wrist roll at kp 50 stop 0.03-0.04 short) |
+| P3 small moves | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real && dora run build/ws/flows/b601_rs_real/b601_rs_real.gen.yml` (`APP_SCALE` 0.1) | `5/5 reached`, no estop | pre-contract node: 5/5 within 0.02 rad (worst 0.016) |
+| P4 full moves | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real_full && dora run build/ws/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` (`APP_SCALE` 1.0) | `5/5 reached`, no estop | pre-contract node: all five executed, no fault or estop, 35 C max; arrival within **0.04 rad**, lag in the direction of travel (0.02 not met: base and wrist roll at kp 50 stop 0.03-0.04 short) |
 
 ### P5-P8: the contract node on the real arm
 
@@ -427,10 +467,10 @@ prints its level with the selection, for example
 
 | Step | Powers motors | Command | Pass when |
 |---|---|---|---|
-| P5 read through the node | no | `cd dataflows && dora run b601_rs_read.yml --stop-after 10s` | `[print_state]` lines with all six joints, near 0 at rest (joints 2 and 3 about -0.022), `enabled=False`, no fault; at the end `read only: the motors were never enabled` |
+| P5 read through the node | no | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_read && dora run build/ws/flows/b601_rs_read/b601_rs_read.gen.yml --stop-after 10s` | `[print_state]` lines with all six joints, near 0 at rest (joints 2 and 3 about -0.022), `enabled=False`, no fault; at the end `read only: the motors were never enabled` |
 | P6 L1, powered, no motion | yes | Three runs, each its own go, each with `W=build/real/<name>-$(date +%Y%m%d-%H%M%S); mkdir -p $W` first: `$L1 $REAL --work $W --only A1` (name `p6-a1`), `$L1 $REAL --work $W --only A2.state_rate` (`p6-a2-state`), `$L1 $REAL --work $W --only A2.status_rate` (`p6-a2-status`). Each runs only the 3 s `boot` scenario; `--only A2` would run every scenario | Each `level: L1 PASS (overridden: arrival_tolerance=0.04) (partial: --only ...)`; the arm does not move; each ends with `[b601_rs] motors disabled`; the failure grep prints nothing; `wall_s` within `length_s` + 3 s (see below) |
 | P7 L1, motion | yes | One at a time, each its own go, each in a fresh `W` (`p7-a3`, ...): `$L1 $REAL --work $W --only <x>` for `A3`, `A4`, `A5`, `A6`, `A7`, `A8`. Once all pass, the whole L1 in one run (`W=build/real/p7-all-...`): `$L1 $REAL --work $W`. This full run, with `--confirm-each` from `$REAL`, is the real-arm L1 record | Each PASS and the failure grep prints nothing. See below for what each does |
-| P8 moves through the gate | yes | `cd dataflows && dora run b601_rs_real_full.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `APP_PROBE=1 dora run b601_rs_real_full.yml` | First: `done: 5/5 reached` (its first move goes to home, all zeros, from wherever P7 left joint 1 and the wrist). With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. `probe: NOT RUN (...)` or `probe: ABORTED (...)` is a fail: the arm stays latched (holding for the probe's estop, damping for a hardware fault: support a lifted arm); Ctrl-C once as below and report. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warnings: see the rules) |
+| P8 moves through the gate | yes | `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow b601_rs_real_full && dora run build/ws/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` (`APP_SCALE` 1.0, arrival 0.04), then, its own go, `python <dora-moveit>/tools/render/render.py --package . --workspace build/ws-probe --flow b601_rs_real_full --set APP_PROBE=1 && dora run build/ws-probe/flows/b601_rs_real_full/b601_rs_real_full.gen.yml` | First: `done: 5/5 reached` (its first move goes to home, all zeros, from wherever P7 left joint 1 and the wrist). With the probe: `probe: PASS` (stop True; go while estopped False with the arm not moving; release True; go after release True), then `back home True`. `probe: NOT RUN (...)` or `probe: ABORTED (...)` is a fail: the arm stays latched (holding for the probe's estop, damping for a hardware fault: support a lifted arm); Ctrl-C once as below and report. Each run: the app finishes and the arm holds at home; press Ctrl-C **once** and wait for `[b601_rs] motors disabled` (or the left-damping warnings: see the rules) |
 
 **After each P6 run: the start time.** `run.py` gives each scenario `--stop-after` of `length_s` + 3 s; a slow
 start of the real node (gravity model, motorbridge, reading, `ensure_mode`, enable) eats that margin, and dora's
