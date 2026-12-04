@@ -10,7 +10,7 @@ import pytest
 from conftest import FakeClock, hw_variant
 
 from b601_rs_node.bus import FakeBus
-from b601_rs_node.controller import ArmController
+from b601_rs_node.controller import FF_RAMP_S, ArmController
 from b601_rs_node.hwconfig import load_hw_config
 
 from conftest import REPO
@@ -202,9 +202,19 @@ def test_track_never_leaves_the_limits_further():
         assert bus.last_command_joints()[0] <= UPPER[0] + 1e-12
 
 
+def ramp_in_feedforward(arm, now=0.0):
+    """Track in place for longer than FF_RAMP_S: the gravity feedforward is then fully in."""
+    t = now
+    while t <= now + FF_RAMP_S + 2 * DT:
+        arm.drive("track", arm.cmd.copy(), t)
+        t += DT
+    return t
+
+
 def test_hold_and_estop_hold_the_target_with_gravity():
     bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
     arm.start(enable=True)
+    ramp_in_feedforward(arm)
     target = np.array([0.0, -0.022, -0.022, 0.0, 0.0, 0.0])  # a hold may be below a limit (hard stop)
     for kind in ("hold", "estop"):
         arm.drive(kind, target, 0.0)
@@ -231,7 +241,8 @@ def test_hold_adds_gravity_feedforward_clipped_per_motor():
     hw = hw_variant(directions=[1, 1, -1, 1, 1, 1])
     bus, arm, clock = make(hw=hw, gravity=lambda q: np.array([0.0, 20.0, 6.0, 2.0, -5.0, 0.0]))
     arm.start(enable=True)
-    arm.drive("hold", np.array(START), 0.0)
+    t = ramp_in_feedforward(arm)
+    arm.drive("hold", np.array(START), t)
     tau = {c[0]: c[5] for c in bus.commands[-6:]}
     # joint2 clipped to its RS06 limit 10; joint3 direction -1; joint5 clipped to its RS00 limit 3
     assert tau == pytest.approx({"joint1": 0.0, "joint2": 10.0, "joint3": -6.0, "joint4": 2.0, "joint5": -3.0,
@@ -244,6 +255,58 @@ def test_gravity_uses_the_measured_position():
     arm.start(enable=True)
     arm.drive("hold", np.array(START) + 0.01, 0.0)
     assert np.allclose(seen[-1], START)
+
+
+def test_no_feedforward_from_enable_until_the_first_track():
+    # P6 A1 (2026-12-03): with the full feedforward from enable, the arm resting on its stops rose 0.006-0.008 rad
+    # (the model over-estimates gravity there); at rest the stops and friction hold the arm without feedforward
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
+    arm.start(enable=True)
+    assert all(c[5] == 0.0 for c in bus.commands)  # the hold sent by enable
+    for i in range(50):  # hold and estop before any track: still none
+        arm.drive("hold" if i % 2 else "estop", np.array(START), i * DT)
+    assert all(c[5] == 0.0 for c in bus.commands)
+
+
+def test_feedforward_ramps_in_from_the_first_track_and_stays():
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
+    arm.start(enable=True)
+    arm.drive("hold", np.array(START), 0.0)
+    taus = []
+    t = DT
+    for _ in range(int(FF_RAMP_S / DT) + 5):
+        arm.drive("track", np.array(START), t)
+        taus.append(bus.commands[-1][5])
+        t += DT
+    assert 0.0 < taus[0] <= DT / FF_RAMP_S + 1e-9  # starts small
+    assert all(b >= a for a, b in zip(taus, taus[1:]))  # rises, never falls
+    assert all(b - a <= DT / FF_RAMP_S + 1e-9 for a, b in zip(taus, taus[1:]))  # at most dt / FF_RAMP_S per cycle
+    assert taus[-1] == pytest.approx(1.0)  # fully in after FF_RAMP_S
+    for kind in ("hold", "estop"):  # stays in for holds after motion (stop, estop)
+        arm.drive(kind, np.array(START), t)
+        assert all(c[5] == pytest.approx(1.0) for c in bus.commands[-6:])
+        t += DT
+
+
+def test_damp_then_hold_keeps_the_ramped_feedforward():
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
+    arm.start(enable=True)
+    t = ramp_in_feedforward(arm)
+    arm.drive("damp", None, t)
+    arm.drive("hold", np.array(START), t + DT)
+    assert all(c[5] == pytest.approx(1.0) for c in bus.commands[-6:])
+
+
+def test_start_feedforward_ramps_in_without_a_track():
+    # tools/hold.py (P2: hold a lifted arm) wants the feedforward without moving
+    bus, arm, clock = make(gravity=lambda q: np.full(6, 1.0))
+    arm.start(enable=True)
+    arm.start_feedforward()
+    t = 0.0
+    while t <= FF_RAMP_S + 2 * DT:
+        arm.drive("hold", np.array(START), t)
+        t += DT
+    assert all(c[5] == pytest.approx(1.0) for c in bus.commands[-6:])
 
 
 def test_no_gravity_model_no_feedforward():

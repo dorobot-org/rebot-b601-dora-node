@@ -9,13 +9,18 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   ``"tracking_error:<joint>"`` (command and measurement further apart than ``max_tracking_error`` for
   ``tracking_breach_ticks`` reads in a row, checked only while holding or tracking). ``None``: all well.
 - ``drive(kind, target, now)``: ``hold`` / ``estop`` hold ``target`` (kp as configured, gravity feedforward at
-  the measured position); ``track`` moves the command toward ``target`` with at most the description's velocity
+  the measured position, see below); ``track`` moves the command toward ``target`` with at most the description's velocity
   and acceleration (none in the description: full speed in ``FULL_SPEED_S``), over the measured time since the
   last ``drive`` (clamped to ``MAX_DT_PERIODS`` control periods, so a stall does not make a jump); a target
   within ``limit_tolerance`` outside a joint limit is clipped to it (the arm rests on hard stops a little past
   the description's limits), further out is a ``ValueError`` (the core refuses such setpoints first); ``damp``:
   kp 0 and damping only, no feedforward (the arm sinks slowly under gravity); ``none``: nothing. Without
   ``enable`` nothing is ever sent.
+- Gravity feedforward: none from ``enable`` until the first ``track`` (or ``start_feedforward()``), then ramped
+  in over ``FF_RAMP_S`` and kept until the motors are disabled. At rest the hard stops and friction hold the arm;
+  the full feedforward from enable lifted it 0.006-0.008 rad (P6 A1, 2026-12-03: the model over-estimates gravity
+  at the rest pose), which the contract forbids at start. An arm enabled while lifted sags under kp alone until
+  the first motion (elbow about 0.05 rad, as in P3); every powered step starts from rest.
 - ``close()``: if enabled, ``exit_damp`` (damp until still, at most 8 s), then disable; an arm not seen still
   after 8 s is left damping (kp 0), not disabled (disabling would drop it). A bus error while damping (a dead or
   failing bus) is reported, not raised, and never followed by a disable: the motors are left on the last frame
@@ -32,6 +37,7 @@ from b601_rs_node.console import say
 
 FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
 MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods (a missed tick + jitter)
+FF_RAMP_S = 0.3  # the gravity feedforward ramps from 0 to full over this time, from the first track
 KINDS = ("hold", "track", "estop", "damp", "none")
 # close()'s outcome -> (line for the operator, goes to stderr)
 EXIT_LINES = {
@@ -80,6 +86,8 @@ class ArmController:
         self._stale = np.zeros(n, dtype=int)
         self._breach = 0
         self.exit_error: Optional[BaseException] = None  # the first bus error while damping on exit
+        self._ff_on = False  # the gravity feedforward has been started (first track, or start_feedforward)
+        self._ff_level = 0.0  # its share now, 0..1 (ramped in over FF_RAMP_S)
 
     # ---------------------------------------------------------------- reading
     def _poll(self):
@@ -139,7 +147,13 @@ class ArmController:
         self.bus.enable_all()
         self.enabled = True
         self._mode = "hold"
+        self._ff_on, self._ff_level = False, 0.0  # no feedforward until the first track (module docstring)
         self._send_hold()
+
+    def start_feedforward(self) -> None:
+        """Start ramping the gravity feedforward in (over ``FF_RAMP_S``) without waiting for a ``track``: for a
+        hold of a lifted arm (``tools/hold.py``)."""
+        self._ff_on = True
 
     def _seed(self) -> None:
         missing = self._poll()
@@ -287,6 +301,10 @@ class ArmController:
             return
         q = self._checked(target, clip=kind == "track")
         if kind == "track":
+            self._ff_on = True
+        if self._ff_on:
+            self._ff_level = min(1.0, self._ff_level + dt / FF_RAMP_S)
+        if kind == "track":
             self._track(q, dt)
         else:
             self.cmd = q
@@ -341,11 +359,13 @@ class ArmController:
             self.bus.send_mit(m.joint, m.to_motor(c), 0.0, m.kp, m.kd, t)
 
     def _gravity_ff(self):
-        """Gravity torque at the measured position, per motor (motor direction applied), clipped per motor."""
+        """Gravity torque at the measured position, per motor (motor direction applied), clipped per motor, times
+        the ramp share (0 until the feedforward is started, see the module docstring)."""
         if self.gravity is None:
             return np.zeros(len(self.hw.motors))
         g = np.asarray(self.gravity(self.q.copy()), dtype=float)
-        return np.array([m.direction * float(np.clip(gi, -m.max_gravity_torque, m.max_gravity_torque))
+        return np.array([self._ff_level * m.direction * float(np.clip(gi, -m.max_gravity_torque,
+                                                                       m.max_gravity_torque))
                          for m, gi in zip(self.hw.motors, g)])
 
     def _send_damp(self):

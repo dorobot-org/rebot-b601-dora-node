@@ -63,6 +63,7 @@ def run(arm, hold_s, damp_s, out=print, sleep=time.sleep, min_lift=None, wait_li
             raise RuntimeError(f"joint2 reads {arm.q[1]:.3f} rad, below --min-lift {min_lift}: "
                                "lift the arm first. Motors not enabled.")
         arm.enable()
+        arm.start_feedforward()  # the node waits for the first motion; this tool holds (a lifted arm) right away
         start = arm.q.copy()
         out(f"enabled, holding at {np.round(start, 4).tolist()}")
         worst, fault = 0.0, None

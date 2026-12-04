@@ -137,6 +137,12 @@ What it does:
   [`arms/b601_rs.dynamics.xml`](arms/b601_rs.dynamics.xml) (the vendor URDF's inertials, no meshes:
   `tools/build_dynamics.py`), clipped per motor to `max_gravity_torque` (10 Nm RS06, 3 Nm RS00). Without it the
   arm sagged in P3 (elbow 0.04-0.054 rad, matching the model's 6.8 Nm at kp 150). `B601_GRAVITY=0` turns it off.
+  **None from enable until the first motion:** it ramps in over 0.3 s from the first tracked setpoint and stays
+  on (holds after motion, stop and estop included) until the motors are disabled. At rest the hard stops and
+  friction hold the arm; with the full feedforward from enable the resting arm rose 0.006-0.008 rad (P6 A1,
+  2026-12-03: elbow off its stop, joint 4 too; the model over-estimates gravity at the rest pose), and the
+  contract wants no motion at start. An arm enabled while lifted therefore sags under kp alone until the first
+  motion (elbow about 0.05 rad): start from rest. `tools/hold.py` ramps it in at once (it holds a lifted arm).
 - **On exit** (dora's STOP) the node damps the arm (kp 0) until it is still (every joint within 0.005 rad for
   0.5 s), then disables the motors (decision B3) and prints `[b601_rs] motors disabled`. **If the arm is still
   sinking after 8 s** (or no feedback came during them) **the motors are not disabled**: they are left with the
