@@ -13,8 +13,10 @@ What the arm does is decided by dora-moveit's ``SetpointAdapterCore`` and carrie
 estop (``malformed_estop``), a bad ``release`` is ignored with a message. The end of ``joint_setpoint`` or
 ``estop`` (``INPUT_CLOSED``, or the upstream node failed) is a stop with id ``upstream_lost:<port>``.
 
-On dora's STOP the node damps the arm until still (at most 8 s), then disables the motors; an arm still
-sinking after 8 s is left damping (kp 0), not disabled. dora 1.1 sends SIGTERM
+On dora's STOP (or when its inputs end) the node, if nothing is latched, lowers joints 2 and 3 under power onto
+their stops (at most 6 s), then damps the arm until still (at most 8 s in all) and disables the motors only if
+the arm is at rest on its stops; otherwise (not at rest, still sinking, a latch) it leaves them damping (kp 0),
+not disabled. dora 1.1 sends SIGTERM
 10 s after its STOP and SIGKILL 5 s later; a second Ctrl-C on ``dora run`` kills the node at once.
 
 Environment:
@@ -188,12 +190,13 @@ def _dora_node():  # pragma: no cover - needs the dora runtime
 
 def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=time.time):
     """Everything that can fail is built before the motors are switched on, and from the switch-on on, close()
-    (damp until still, then disable) always runs."""
+    (lower the arm onto its stops if nothing is latched, damp until still, disable only at rest) always runs."""
     from dora_moveit.controller.truth import TruthLog
 
     desc = load_description(env)
     arm, enable = build_controller(env, desc)
     ports: Optional[ContractPorts] = None
+    adapter: Optional[B601Adapter] = None
     try:
         chain = desc.chains[0].name
         adapter = B601Adapter(arm, make_core(desc), chain, enable, wall=wall)
@@ -209,7 +212,7 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
     finally:
         try:
             # if the motors were enabled: damp until still (at most 8 s), then disable; not still: leave damping
-            outcome = arm.close()
+            outcome = arm.close(lower=adapter is not None and adapter.exit_may_lower())
         except BaseException:
             say("[b601_rs] ERROR: closing the arm failed: the motors may still be enabled (cut the 48 V)")
             raise

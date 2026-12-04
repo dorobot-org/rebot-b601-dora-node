@@ -22,6 +22,7 @@ VMAX = np.array([1.0, 1.0, 1.0, 1.5, 1.5, 1.5])
 AMAX = VMAX / 0.5
 DT = 1.0 / HW.control_hz
 START = (0.0, 0.2, 0.3, 0.0, 0.0, 0.0)
+REST = (0.0, -0.022, -0.022, 0.0, 0.0, 0.0)  # joints 2 and 3 on their hard stops
 
 
 def make(start_joints=START, hw=HW, bus=None, gravity=None, **kw):
@@ -334,6 +335,11 @@ def test_unknown_kind_is_an_error():
 
 # ---------------------------------------------------------------- exit
 
+# a little above the rest pose: joint2 reaches rest (within rest_tolerance of its lower limit 0) while sinking,
+# so these tests are about stillness; a lifted arm that never reaches rest is tested further below
+SINK_START = (0.0, 0.1, 0.0, 0.0, 0.0, 0.0)
+
+
 class SinkingBus(FakeBus):
     """The fake arm, but damped (kp 0) joint2 sinks at `rate` rad/s until `until` s on `clock`."""
 
@@ -359,7 +365,7 @@ class SinkingBus(FakeBus):
 
 def make_sinking(until):
     clock = FakeClock()
-    bus = SinkingBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=until)
+    bus = SinkingBus(HW, SINK_START, clock, until=until)
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
     arm.start(enable=True)
     return bus, arm, clock
@@ -374,7 +380,7 @@ def test_exit_damps_until_still_then_disables():
     assert exit_frames and all(c[3] == 0.0 and c[4] > 0.0 for c in exit_frames)
     # still = moved < 0.005 rad within 0.5 s: at 0.1 rad/s the last 0.04 s of sinking count as still
     assert 2.4 <= bus.disabled_at <= 2.5 + 3 * DT
-    assert bus.motor_pos("joint2") == pytest.approx(1.0 - 0.2, abs=1e-6)
+    assert bus.motor_pos("joint2") == pytest.approx(SINK_START[1] - 0.2, abs=1e-6)
     assert bus.enabled is False and arm.enabled is False
 
 
@@ -447,7 +453,7 @@ class FrozenReadingBus(SinkingBus):
 
 def make_frozen(until, back=1e9):
     clock = FakeClock()
-    bus = FrozenReadingBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=until, back=back)
+    bus = FrozenReadingBus(HW, SINK_START, clock, until=until, back=back)
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
     arm.start(enable=True)
     for j in HW.joints:
@@ -461,7 +467,7 @@ def test_exit_with_link_lost_damps_the_full_max_s():
     bus, arm, clock = make_frozen(until=1e9)
     assert arm.close() == "damping"
     assert 8.0 <= clock() <= 8.0 + 2 * DT
-    assert bus.motor_pos("joint2") < 1.0 - 0.7  # it kept sinking all along, unseen
+    assert bus.motor_pos("joint2") < SINK_START[1] - 0.7  # it kept sinking all along, unseen
     assert bus.disabled_at is None and bus.enabled is True
 
 
@@ -517,7 +523,7 @@ class FailingDampBus(SinkingBus):
 
 def make_failing(until, **kw):
     clock = FakeClock()
-    bus = FailingDampBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=until, **kw)
+    bus = FailingDampBus(HW, SINK_START, clock, until=until, **kw)
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
     arm.start(enable=True)
     return bus, arm, clock
@@ -535,7 +541,7 @@ def test_a_transient_bus_error_while_damping_never_disables_a_sinking_arm(capsys
     later = [c for c in bus.commands[n:] if c[0] == "joint2"]
     assert len(later) > 8.0 / DT * 0.9 and all(c[3] == 0.0 for c in later)  # kept being damped
     assert all(bus.last_kp(j) == 0.0 for j in HW.joints)  # every motor ends on the damp frame
-    assert bus.motor_pos("joint2") < 1.0 - 0.7  # it kept sinking (braked), it was never dropped
+    assert bus.motor_pos("joint2") < SINK_START[1] - 0.7  # it kept sinking (braked), it was never dropped
     err = capsys.readouterr().err
     assert "No buffer space available" in err
 
@@ -560,7 +566,7 @@ def test_a_transient_read_error_restarts_the_stillness_count():
             super().poll()
 
     clock = FakeClock()
-    bus = FailingReadBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=1.8)
+    bus = FailingReadBus(HW, SINK_START, clock, until=1.8)
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
     arm.start(enable=True)
     assert arm.close() == "disabled"
@@ -647,7 +653,7 @@ class NoDisableBus(FakeBus):
 
 
 def test_close_reports_a_disable_that_did_not_go_out():
-    bus, arm, clock = make(bus=NoDisableBus(HW, start_joints=START))
+    bus, arm, clock = make(bus=NoDisableBus(HW, start_joints=REST))
     arm.start(enable=True)
     assert arm.close() == "not_disabled"
 
@@ -672,7 +678,7 @@ class InterruptOnceBus(SinkingBus):
 def test_interrupt_inside_the_damp_frame_still_damps_every_motor(after):
     # the warning says kp 0: every motor must have the damp frame, not some still on their hold frame (kp > 0)
     clock = FakeClock()
-    bus = InterruptOnceBus(HW, (0.0, 1.0, 0.5, 0.0, 0.0, 0.0), clock, until=1e9, after=after)
+    bus = InterruptOnceBus(HW, SINK_START, clock, until=1e9, after=after)
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
     arm.start(enable=True)
     with pytest.raises(KeyboardInterrupt):
@@ -724,3 +730,126 @@ def test_interrupt_during_a_close_without_enabled_motors_sends_no_mit_frame(caps
     assert bus.commands[n:] == []
     assert bus.disable_calls >= 1 and bus.enabled is False
     assert "left damping" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- exit: lowering, and disable only at rest
+
+LIFTED = (0.96, 0.60, 0.64, 0.56, -0.61, 0.90)  # where P7 A3 left the arm (2026-12-03)
+
+
+def test_a_still_lifted_arm_is_never_disabled(capsys):
+    # P7 A3: damped at shoulder 0.60 / elbow 0.64, friction held the arm (the fake arm does not sink when damped);
+    # it counted as still, the disable dropped it. Without lowering it is now left damping.
+    bus, arm, clock = make(start_joints=LIFTED)
+    arm.start(enable=True)
+    n = len(bus.commands)
+    assert arm.close() == "not_at_rest"
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert bus.commands[n:] and all(c[3] == 0.0 for c in bus.commands[n:])  # damp frames only, no lowering
+    err = capsys.readouterr().err
+    assert "arm still but not at rest on its stops (joint2 +0.600, joint3 +0.640)" in err
+
+
+def lowering_frames(bus, n):
+    return [c for c in bus.commands[n:] if c[3] > 0.0]
+
+
+def test_exit_lowers_a_lifted_arm_onto_its_stops_then_disables(capsys):
+    bus, arm, clock = make(start_joints=LIFTED)
+    arm.start(enable=True)
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    frames = lowering_frames(bus, n)
+    assert frames, "no powered lowering"
+    by_joint = {j: [c[1] for c in frames if c[0] == j] for j in HW.joints}
+    for j, q0 in zip(HW.joints, LIFTED):
+        if j in HW.rest_joints:
+            xs = by_joint[j]
+            assert all(b <= a + 1e-12 for a, b in zip(xs, xs[1:])), f"{j} never rises"
+            assert xs[-1] == pytest.approx(LOWER[HW.joints.index(j)], abs=1e-6)  # down to the lower limit
+            steps = [abs(b - a) / DT for a, b in zip(xs, xs[1:])]
+            assert max(steps) <= HW.exit_lower_speed * 1.05  # peak speed
+        else:
+            assert by_joint[j] == pytest.approx([q0] * len(by_joint[j]))  # the others hold
+    damp = bus.commands[n + len(frames):]
+    assert damp and all(c[3] == 0.0 for c in damp)  # then damped, then disabled
+    assert bus.disable_calls == 1 and bus.enabled is False
+    t = clock()
+    assert t <= HW.exit_lower_max_s + 2.0
+    assert "lowering the arm onto its stops (joint2 +0.600, joint3 +0.640" in capsys.readouterr().out
+
+
+def test_exit_at_rest_does_not_lower():
+    bus, arm, clock = make(start_joints=REST)
+    arm.start(enable=True)
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    assert not lowering_frames(bus, n)
+
+
+def test_exit_lowering_never_raises_a_rest_joint():
+    start = (0.0, 0.5, -0.022, 0.0, 0.0, 0.0)  # shoulder lifted, elbow on its stop below the limit
+    bus, arm, clock = make(start_joints=start)
+    arm.start(enable=True)
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    j3 = [c[1] for c in lowering_frames(bus, n) if c[0] == "joint3"]
+    assert j3 and max(j3) <= -0.022 + 1e-12
+
+
+def test_exit_lowering_takes_at_most_exit_lower_max_s():
+    start = (0.0, 2.9, 3.1, 0.0, 0.0, 0.0)  # far up: faster than exit_lower_speed, within the cap
+    bus, arm, clock = make(start_joints=start)
+    arm.start(enable=True)
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    assert len(lowering_frames(bus, n)) / 6 * DT <= HW.exit_lower_max_s + 1.0 + 2 * DT
+
+
+def test_exit_lowering_stops_on_a_blocked_joint_and_leaves_damping(capsys):
+    # the arm is blocked (joint2 does not follow): tracking_error stops the lowering; damped, not at rest:
+    # never disabled
+    bus = FakeBus(HW, start_joints=LIFTED, stuck=("joint2",))
+    bus2, arm, clock = make(bus=bus)
+    arm.start(enable=True)
+    assert arm.close(lower=True) == "not_at_rest"
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert all(bus.last_kp(j) == 0.0 for j in HW.joints)  # every motor ends on the damp frame
+    assert "lowering on exit stopped: tracking_error:joint2" in capsys.readouterr().err
+
+
+def test_exit_lowering_stops_on_a_bus_error_and_never_disables_a_lifted_arm(capsys):
+    class FailOnceBus(FakeBus):
+        fired = False
+
+        def send_mit(self, joint, pos, vel, kp, kd, tau):
+            if kp > 0 and self.enabled and not self.fired and len(self.commands) > 40:
+                self.fired = True
+                raise OSError("No buffer space available")
+            super().send_mit(joint, pos, vel, kp, kd, tau)
+
+    bus = FailOnceBus(HW, start_joints=LIFTED)
+    _, arm, clock = make(bus=bus)
+    arm.start(enable=True)
+    assert arm.close(lower=True) == "not_at_rest"
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert "lowering on exit stopped by an error" in capsys.readouterr().err
+
+
+def test_interrupt_while_lowering_leaves_damping():
+    class InterruptBus(FakeBus):
+        fired = False
+
+        def send_mit(self, joint, pos, vel, kp, kd, tau):
+            super().send_mit(joint, pos, vel, kp, kd, tau)
+            if kp > 0 and self.enabled and not self.fired and len(self.commands) > 60:
+                self.fired = True
+                raise KeyboardInterrupt
+
+    bus = InterruptBus(HW, start_joints=LIFTED)
+    _, arm, clock = make(bus=bus)
+    arm.start(enable=True)
+    with pytest.raises(KeyboardInterrupt):
+        arm.close(lower=True)
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert all(bus.last_kp(j) == 0.0 for j in HW.joints)

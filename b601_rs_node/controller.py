@@ -21,8 +21,11 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   the full feedforward from enable lifted it 0.006-0.008 rad (P6 A1, 2026-12-03: the model over-estimates gravity
   at the rest pose), which the contract forbids at start. An arm enabled while lifted sags under kp alone until
   the first motion (elbow about 0.05 rad, as in P3); every powered step starts from rest.
-- ``close()``: if enabled, ``exit_damp`` (damp until still, at most 8 s), then disable; an arm not seen still
-  after 8 s is left damping (kp 0), not disabled (disabling would drop it). A bus error while damping (a dead or
+- ``close(lower)``: if enabled and ``lower`` (the node passes it when nothing is latched: no estop, no hardware
+  fault), ``exit_lower`` first lowers the rest joints (``hw.rest_joints``) under power to their lower limit; then
+  ``exit_damp`` (damp until still); then disable, **only if every rest joint is at rest** (``at_rest``). Still is
+  not at rest: in P7 A3 friction held a damped arm lifted, it counted as still, the disable dropped it. An arm not
+  at rest, or not seen still after ``exit_damp``'s ``max_s``, is left damping (kp 0), not disabled. A bus error while damping (a dead or
   failing bus) is reported, not raised, and never followed by a disable: the motors are left on the last frame
   that reached them (``damp_failed``). It returns what happened (``EXIT_LINES``).
 """
@@ -37,6 +40,7 @@ from b601_rs_node.console import say
 
 FULL_SPEED_S = 0.5  # a joint without an acceleration in the description reaches full speed in this time (B4)
 MAX_DT_PERIODS = 2.5  # the time step of one drive is at most this many periods (a missed tick + jitter)
+MIN_JERK_PEAK = 1.875  # peak speed of a minimum-jerk move = this * distance / duration
 FF_RAMP_S = 0.3  # the gravity feedforward ramps from 0 to full over this time, from the first track
 KINDS = ("hold", "track", "estop", "damp", "none")
 # close()'s outcome -> (line for the operator, goes to stderr)
@@ -46,6 +50,8 @@ EXIT_LINES = {
     "not_disabled": ("WARNING: the disable did not reach the motors: they may still be enabled (cut the 48 V)", True),
     "damping": ("WARNING: motors left damping (kp 0), not disabled: support the arm and cut the 48 V once it "
                 "rests", True),
+    "not_at_rest": ("WARNING: arm not at rest on its stops: motors left damping (kp 0), not disabled — support the "
+                    "arm, lower it onto its stops, then cut the 48 V", True),
     "damp_failed": ("WARNING: damping on exit failed (bus error): motors not disabled, left on the last frame that "
                     "reached them — support the arm and cut the 48 V once it rests", True),
 }
@@ -71,6 +77,7 @@ class ArmController:
             raise ValueError(f"limits for {len(self.lower)} joints, hardware has {n}")
         self.amax = np.array([v / FULL_SPEED_S if a is None else float(a) for v, a in zip(self.vmax, acc)])
         self.period = 1.0 / hw.control_hz
+        self._rest_idx = [hw.joints.index(j) for j in hw.rest_joints]
         self.enabled = False
         self.enable_attempted = False
         self.q = np.zeros(n)
@@ -162,14 +169,24 @@ class ArmController:
         self._stale[:] = 0
         self.cmd = self.q.copy()
 
-    def close(self) -> str:
-        """End: if enabled, damp until still (``exit_damp``), then disable. Returns what happened:
+    def at_rest(self) -> bool:
+        """Every rest joint (``hw.rest_joints``) within ``hw.rest_tolerance`` above its lower limit (or below it)."""
+        return all(self.q[i] <= self.lower[i] + self.hw.rest_tolerance for i in self._rest_idx)
+
+    def _rest_report(self) -> str:
+        return ", ".join(f"{self.hw.motors[i].joint} {self.q[i]:+.3f}" for i in self._rest_idx)
+
+    def close(self, lower: bool = False) -> str:
+        """End: if enabled, lower the arm under power (``exit_lower``, only with ``lower``), damp until still
+        (``exit_damp``), then disable if the arm is at rest. Returns what happened:
 
         - ``"disabled"``: the motors were enabled (or enabling was attempted) and the disable went out;
         - ``"never_enabled"``: read only; the disable went out as a read, nothing was ever powered;
         - ``"not_disabled"``: the bus could not send the disable (reported); the motors may still be enabled;
         - ``"damping"``: the arm was not seen still within ``exit_damp``'s ``max_s``: the motors are left
           enabled with the damp frame (kp 0), because disabling a sinking arm would drop it;
+        - ``"not_at_rest"``: still, but a rest joint is not at rest (friction holds the damped arm lifted): left
+          damping, never disabled (the disable would drop it);
         - ``"damp_failed"``: a bus error while damping (sending the damp frame or reading) and the arm not seen
           still afterwards, or ``exit_damp`` itself failed: the damp frame is sent once more (best effort) and the
           motors are left on the last frame that reached them, never disabled. A bus that failed once may carry
@@ -179,12 +196,19 @@ class ArmController:
         Never raises for a dead or failing bus (it is reported). An interrupt (KeyboardInterrupt, SystemExit)
         while damping leaves the motors damping and is raised again; one while not enabled closes the bus as usual
         (no MIT frame) and is raised again. The warnings cannot raise (``say``)."""
-        left = None  # None: disable; "damping" / "damp_failed": leave the motors as they are
+        left = None  # None: disable; "damping" / "not_at_rest" / "damp_failed": leave the motors as they are
         try:
             if self.enabled:
                 self.exit_error = None
-                if not self.exit_damp():
+                t0 = self.clock()
+                if lower and not self.at_rest():
+                    self.exit_lower()
+                if not self.exit_damp(max_s=max(2.0, 8.0 - (self.clock() - t0))):
                     left = "damp_failed" if self.exit_error is not None else "damping"
+                elif not self.at_rest():
+                    left = "not_at_rest"
+                    say(f"[b601_rs] WARNING: arm still but not at rest on its stops ({self._rest_report()}); "
+                        "motors left damping (kp 0), not disabled")
         except Exception as e:  # noqa: BLE001 - exit_damp failed outside its own error handling: never disable
             left = "damp_failed"
             say(f"[b601_rs] WARNING: damping on exit failed: {e!r}")
@@ -214,7 +238,7 @@ class ArmController:
                 except Exception:  # noqa: BLE001
                     pass
             return left
-        if left == "damping":
+        if left in ("damping", "not_at_rest"):
             self.bus.close(disable=False)
             return left
         try:
@@ -224,6 +248,44 @@ class ArmController:
         if not self.enable_attempted:
             return "never_enabled"
         return "not_disabled" if sent is False else "disabled"
+
+    def exit_lower(self) -> bool:
+        """Lower the rest joints under power (kp, gravity feedforward) to their lower limit, the other joints holding
+        their command: a straight line in joint space, minimum-jerk in time, peak speed ``hw.exit_lower_speed``,
+        at most ``hw.exit_lower_max_s`` (then faster, within the description's velocity). A rest joint is never
+        raised. Returns True when the arm is at rest. Stops at once, returning False, on a hardware fault from
+        ``read`` (``link_lost``, ``tracking_error`` - e.g. the arm is blocked -, ``over_temperature``) or a bus
+        error (reported); ``close`` then damps. An interrupt is raised (``close`` damps and leaves damping)."""
+        hw = self.hw
+        start = self.cmd.copy() if self.cmd is not None else self.q.copy()
+        goal = start.copy()
+        for i in self._rest_idx:
+            goal[i] = min(start[i], self.lower[i])
+        dist = float(np.max(np.abs(goal - start)))
+        if dist <= 0.0:
+            return self.at_rest()
+        dur = min(max(MIN_JERK_PEAK * dist / hw.exit_lower_speed, 1.0), hw.exit_lower_max_s)
+        say(f"[b601_rs] lowering the arm onto its stops ({self._rest_report()}, {dur:.1f} s)", err=False)
+        t0 = self.clock()
+        try:
+            while True:
+                now = self.clock()
+                s = min((now - t0) / dur, 1.0)
+                r = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+                self.drive("track", start + (goal - start) * r, now, clip=False)
+                self.sleep(self.period)
+                fault = self.read(self.clock())
+                if fault is not None:
+                    say(f"[b601_rs] WARNING: lowering on exit stopped: {fault} ({self.fault_detail}); damping")
+                    return False
+                if s >= 1.0 and (self.at_rest() or self.clock() - t0 >= dur + 1.0):
+                    if not self.at_rest():
+                        say(f"[b601_rs] WARNING: lowering on exit ended with the arm not at rest "
+                            f"({self._rest_report()}); damping")
+                    return self.at_rest()
+        except Exception as e:  # noqa: BLE001 - a bus error (or any): stop lowering, damp (exit_damp reports its own)
+            say(f"[b601_rs] WARNING: lowering on exit stopped by an error: {e!r}; damping")
+            return False
 
     def exit_damp(self, max_s: float = 8.0, still_eps: float = 0.005, still_s: float = 0.5) -> bool:
         """Damp (kp 0) until every joint moved less than ``still_eps`` within ``still_s``, at most ``max_s``.
@@ -286,8 +348,12 @@ class ArmController:
         return False
 
     # ---------------------------------------------------------------- commands
-    def drive(self, kind: str, target: Optional[np.ndarray], now: float) -> None:
-        """Send one cycle's command (see the module docstring). Without ``enable`` nothing is sent."""
+    def drive(self, kind: str, target: Optional[np.ndarray], now: float, clip: bool = True) -> None:
+        """Send one cycle's command (see the module docstring). Without ``enable`` nothing is sent.
+
+        ``clip=False`` (``exit_lower`` only): a ``track`` target is not clipped into the limits, so a joint resting
+        on its hard stop below its lower limit is not raised to the limit; its command still never goes further
+        outside a limit than it already is."""
         if kind not in KINDS:
             raise ValueError(f"drive: unknown kind {kind!r} (one of {KINDS})")
         dt = self.period if self._t_drive is None else min(max(now - self._t_drive, 0.0),
@@ -299,7 +365,7 @@ class ArmController:
             self._mode = "damp"
             self._send_damp()
             return
-        q = self._checked(target, clip=kind == "track")
+        q = self._checked(target, clip=kind == "track" and clip)
         if kind == "track":
             self._ff_on = True
         if self._ff_on:

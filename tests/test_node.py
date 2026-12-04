@@ -67,7 +67,7 @@ def test_gravity_feedforward_on_by_default():
     assert build_controller({"B601_BUS": "fake", "B601_GRAVITY": "0"})[0].gravity is None
 
 
-def _fake_arm(monkeypatch, enable=True):
+def _fake_arm(monkeypatch, enable=True, start=None):
     """build_controller on the fake bus (motors on unless ``enable`` False), on a fake clock (close() damps until
     still)."""
     from conftest import FakeClock
@@ -80,6 +80,8 @@ def _fake_arm(monkeypatch, enable=True):
         arm, on = real({"B601_BUS": "fake", "B601_ENABLE": "1" if enable else ""}, desc)
         clock = FakeClock()
         arm.clock, arm.sleep = clock, clock.sleep
+        for j, q in zip(arm.hw.joints, start or ()):  # where the fake arm is before the node reads it
+            arm.bus.move_by_hand(j, q)
         built.append(arm)
         return arm, on
 
@@ -172,11 +174,11 @@ class StubNode:
         self.sent.append((self.clock(), port, value))
 
 
-def run_node(monkeypatch, events, env=None, enable=True):
+def run_node(monkeypatch, events, env=None, enable=True, start=None):
     """main() on the fake arm with a stub Node; returns (node, the arm)."""
     import b601_rs_node.node as node_mod
 
-    built = _fake_arm(monkeypatch, enable)
+    built = _fake_arm(monkeypatch, enable, start)
     clock = FakeClock(100.0)
     node = StubNode(events + [{"type": "STOP"}], clock)
     node_mod.main(node_factory=lambda: node, env={"B601_BUS": "fake", "B601_ENABLE": "1", **(env or {})},
@@ -343,7 +345,7 @@ def test_truth_log_closed_even_if_closing_the_arm_raises(monkeypatch, capsys):
     closed = []
     monkeypatch.setattr(node_mod.ContractPorts, "close", lambda self: closed.append(True))
 
-    def broken_close(self):
+    def broken_close(self, lower=False):
         raise RuntimeError("bus driver crashed")
 
     monkeypatch.setattr(ArmController, "close", broken_close)
@@ -409,3 +411,22 @@ def test_exit_lines_on_a_broken_stdout_and_stderr_do_not_raise(monkeypatch, outc
     monkeypatch.setattr(node_mod.ContractPorts, "close", close_then_break)
     node, arm = run_node(monkeypatch, [tick()])
     assert arm.bus.enabled is (outcome == "damping")
+
+
+LIFTED = [0.0, 0.6, 0.64, 0.0, 0.0, 0.0]
+
+
+def test_exit_lowers_a_lifted_arm_when_nothing_is_latched(monkeypatch, capsys):
+    node, arm = run_node(monkeypatch, [tick() for _ in range(5)], start=LIFTED)
+    out = capsys.readouterr().out
+    assert "[b601_rs] lowering the arm onto its stops" in out and "[b601_rs] motors disabled" in out
+    assert arm.bus.disable_calls >= 1 and arm.at_rest()
+
+
+def test_exit_after_an_estop_does_not_lower_and_never_disables_a_lifted_arm(monkeypatch, capsys):
+    events = [tick() for _ in range(3)] + [request("estop", encode_estop("op"))] + [tick() for _ in range(5)]
+    node, arm = run_node(monkeypatch, events, start=LIFTED)
+    captured = capsys.readouterr()
+    assert "lowering the arm" not in captured.out
+    assert "arm not at rest on its stops: motors left damping" in captured.err
+    assert arm.bus.enabled is True and not arm.at_rest()

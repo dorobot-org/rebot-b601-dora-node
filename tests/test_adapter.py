@@ -463,3 +463,29 @@ def test_read_only_fake_bus_sends_nothing():
     cycles(ad, clock, 0.1)
     arm.close()
     assert bus.commands == [] and bus.enable_calls == 0
+
+
+
+# ---------------------------------------------------------------- exit
+
+def test_exit_may_lower_only_with_nothing_latched():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    assert ad.exit_may_lower()
+    ad.on_estop("op", clock())
+    ad.tick(clock())
+    assert not ad.exit_may_lower()  # the operator stopped the arm: it may be blocked
+    clock.sleep(PERIOD)
+    ad.on_release("r1", clock())
+    ad.tick(clock())
+    assert ad.exit_may_lower()
+
+
+def test_exit_may_not_lower_after_a_hardware_fault():
+    bus, arm, ad, clock = make()
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.freeze("joint4")
+    for _ in range(HW.stale_feedback_ticks + 1):
+        ad.tick(clock())
+        clock.sleep(PERIOD)
+    assert not ad.exit_may_lower()

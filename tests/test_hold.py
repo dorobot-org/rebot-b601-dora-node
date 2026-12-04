@@ -8,7 +8,7 @@ from b601_rs_node.bus import FakeBus
 from test_motorbridge_bus import HW
 from tools.hold import run
 
-LIM = ([-3.0] * 6, [3.0] * 6, [1.0] * 6)
+LIM = ([-3.0, 0.0, 0.0, -3.0, -3.0, -3.0], [3.0] * 6, [1.0] * 6)  # joints 2 and 3 rest at their lower limit 0
 
 
 def ArmController(bus, hw, *lim):  # noqa: N802 - the controller on a fake clock (close() damps until still)
@@ -19,7 +19,7 @@ def ArmController(bus, hw, *lim):  # noqa: N802 - the controller on a fake clock
 
 
 def test_holds_then_damps_then_disables():
-    bus = FakeBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    bus = FakeBus(HW, start_joints=[0.1, 0.02, 0.03, 0.0, 0.0, 0.0])
     arm = ArmController(bus, HW, *LIM)
     lines = []
     report = run(arm, hold_s=0.2, damp_s=0.1, out=lines.append, sleep=lambda s: None)
@@ -28,7 +28,7 @@ def test_holds_then_damps_then_disables():
     assert bus.commands[-1][3] == 0.0  # the last frame was a damp frame
     assert bus.enabled is False
     assert report["hold_max_error"] == pytest.approx(0.0)
-    assert np.allclose(report["start"], [0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    assert np.allclose(report["start"], [0.1, 0.02, 0.03, 0.0, 0.0, 0.0])
     assert set(report) == {"start", "hold_max_error", "sink", "fault"}  # no always-True "damped"
     assert report["fault"] is None
 
@@ -37,7 +37,7 @@ def test_holds_with_the_gravity_feedforward_from_the_start():
     # the node waits for the first motion before its feedforward; hold.py holds a lifted arm, so it ramps it in
     from b601_rs_node.controller import FF_RAMP_S, ArmController as Arm
 
-    bus = FakeBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    bus = FakeBus(HW, start_joints=[0.1, 0.02, 0.03, 0.0, 0.0, 0.0])
     clock = FakeClock()
     arm = Arm(bus, HW, *LIM, gravity=lambda q: np.full(6, 1.0), clock=clock, sleep=clock.sleep)
     run(arm, hold_s=FF_RAMP_S + 0.2, damp_s=0.1, out=lambda s: None, sleep=clock.sleep)
@@ -45,7 +45,7 @@ def test_holds_with_the_gravity_feedforward_from_the_start():
 
 
 def test_fault_while_holding_stops_the_hold():
-    bus = FakeBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    bus = FakeBus(HW, start_joints=[0.1, 0.02, 0.03, 0.0, 0.0, 0.0])
     arm = ArmController(bus, HW, *LIM)
     lines = []
 
@@ -115,7 +115,7 @@ def test_says_when_the_disable_did_not_reach_the_motors():
             super().close(disable)
             return False  # MotorBridgeBus: disable_all failed (e.g. CAN interface down)
 
-    bus = NoDisableBus(HW, start_joints=[0.1, 0.2, 0.3, 0.0, 0.0, 0.0])
+    bus = NoDisableBus(HW, start_joints=[0.1, 0.02, 0.03, 0.0, 0.0, 0.0])
     lines = []
     run(ArmController(bus, HW, *LIM), hold_s=0.1, damp_s=0.1, out=lines.append, sleep=lambda s: None)
     assert "motors disabled" not in lines and any("did not reach the motors" in line for line in lines)

@@ -36,6 +36,10 @@ class HwConfig:
     stale_feedback_ticks: int
     limit_tolerance: float
     max_temperature_c: float
+    rest_joints: Tuple[str, ...]  # gravity-loaded joints that rest on their hard stops at the lower limit
+    rest_tolerance: float  # rad: such a joint is at rest within this of its lower limit
+    exit_lower_speed: float  # rad/s: peak speed of the powered lowering on exit
+    exit_lower_max_s: float  # s: the lowering takes at most this long
     motors: Tuple[MotorCfg, ...]
 
     @property
@@ -44,7 +48,8 @@ class HwConfig:
 
 
 _TOP = ("channel", "control_hz", "damp_kd_scale", "max_tracking_error", "tracking_breach_ticks",
-        "stale_feedback_ticks", "limit_tolerance", "max_temperature_c", "motors")
+        "stale_feedback_ticks", "limit_tolerance", "max_temperature_c", "rest_joints", "rest_tolerance",
+        "exit_lower_speed", "exit_lower_max_s", "motors")
 _MOTOR = ("joint", "can_id", "feedback_id", "model", "kp", "kd", "max_gravity_torque", "direction", "offset")
 
 
@@ -61,7 +66,12 @@ def load_hw_config(path: Path) -> HwConfig:
         motors.append(MotorCfg(m["joint"], int(m["can_id"]), int(m["feedback_id"]), str(m["model"]),
                                float(m["kp"]), float(m["kd"]), float(m["max_gravity_torque"]),
                                float(m["direction"]), float(m["offset"])))
+    joints = [m.joint for m in motors]
+    rest = tuple(str(j) for j in data["rest_joints"])
+    if not rest or any(j not in joints for j in rest):
+        raise ValueError(f"{path}: rest_joints {list(rest)} must name joints of {joints}")
     return HwConfig(str(data["channel"]), float(data["control_hz"]), float(data["damp_kd_scale"]),
                     float(data["max_tracking_error"]), int(data["tracking_breach_ticks"]),
                     int(data["stale_feedback_ticks"]), float(data["limit_tolerance"]),
-                    float(data["max_temperature_c"]), tuple(motors))
+                    float(data["max_temperature_c"]), rest, float(data["rest_tolerance"]),
+                    float(data["exit_lower_speed"]), float(data["exit_lower_max_s"]), tuple(motors))
