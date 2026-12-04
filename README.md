@@ -318,7 +318,8 @@ Rules for every step:
 
   **The direction alone is not a reason**: in L1, joint 1 and the wrist move toward the middle of their range from
   wherever they start, which can be either way (see P7).
-- **Not a cut-at-once: `arm still sinking after 8 s`.** The node prints `[b601_rs] WARNING: arm still sinking after 8 s;
+- **Not a cut-at-once: `arm still sinking after 8 s`** (after a lowering the damping is shorter, the line then
+  says `after 2 s` or so: the same case). The node prints `[b601_rs] WARNING: arm still sinking after 8 s;
   motors left damping (kp 0) — support the arm and cut the 48 V once it rests` and then `[b601_rs] WARNING: motors
   left damping (kp 0), not disabled: support the arm and cut the 48 V once it rests`. The motors are still on,
   braking the slow sink. Support the arm (or let it settle onto its stops), cut the 48 V once it rests, switch the

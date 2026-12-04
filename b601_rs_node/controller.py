@@ -293,6 +293,9 @@ class ArmController:
             goal[i] = min(start[i], self.lower[i])
         dist = float(np.max(np.abs(goal - start)))
         if dist <= 0.0:
+            if not self.at_rest():  # a rest joint reads further below its limit than the stops allow
+                say(f"[b601_rs] WARNING: lowering on exit skipped: a rest joint reads below its stops "
+                    f"({self._rest_report()}), not trusted; damping")
             return self.at_rest()
         reach = hw.exit_lower_speed * (hw.exit_lower_max_s - EXIT_SETTLE_S) / MIN_JERK_PEAK
         part = ""
@@ -304,6 +307,7 @@ class ArmController:
         say(f"[b601_rs] lowering the arm onto its stops ({self._rest_report()}, {dur:.1f} s{part})", err=False)
         block_ticks = max(1, int(round(EXIT_BLOCK_S * hw.control_hz)))
         blocked = 0
+        worst_err = 0.0  # the largest command - position error of the lowering (the block detector's margin)
         t0 = self.clock()
         try:
             while True:
@@ -318,12 +322,15 @@ class ArmController:
                     return False
                 err = np.abs(self.cmd - self.q)
                 worst = int(np.argmax(err))
+                worst_err = max(worst_err, float(err[worst]))
                 blocked = blocked + 1 if err[worst] > EXIT_BLOCK_ERROR else 0
                 if blocked >= block_ticks:
                     say(f"[b601_rs] WARNING: lowering on exit stopped: the arm does not follow "
                         f"({hw.motors[worst].joint} {err[worst]:.3f} rad from its command: blocked?); damping")
                     return False
                 if s >= 1.0 and (self.at_rest() or self.clock() - t0 >= dur + EXIT_SETTLE_S):
+                    say(f"[b601_rs] lowered in {self.clock() - t0:.1f} s ({self._rest_report()}; largest error "
+                        f"{worst_err:.3f} rad, block limit {EXIT_BLOCK_ERROR})", err=False)
                     if not self.at_rest():
                         say(f"[b601_rs] WARNING: lowering on exit ended with the arm not at rest "
                             f"({self._rest_report()}); damping")

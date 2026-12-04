@@ -938,8 +938,16 @@ def test_exit_after_damping_starts_from_the_measured_position():
         assert max(xs) <= sunk[k] + 1e-9, f"{j} rose toward the stale command"
 
 
-def test_a_reading_far_below_the_limit_is_not_at_rest():
+def test_a_reading_far_below_the_limit_is_not_at_rest(capsys):
     bus, arm, clock = make(start_joints=(0.0, -0.5, -0.022, 0.0, 0.0, 0.0))  # a wrong mapping, not rest
     arm.start(enable=True)
     assert not arm.at_rest()
-    assert arm.close() == "not_at_rest"
+    assert arm.close(lower=True) == "not_at_rest"
+    assert "WARNING: lowering on exit skipped: a rest joint reads below its stops" in capsys.readouterr().err
+
+
+def test_the_lowering_reports_its_largest_error(capsys):
+    bus, arm, clock = make(start_joints=LIFTED)
+    arm.start(enable=True)
+    assert arm.close(lower=True) == "disabled"
+    assert "largest error 0.000 rad, block limit 0.08" in capsys.readouterr().out
