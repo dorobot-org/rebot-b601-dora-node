@@ -18,8 +18,10 @@ against each of them. dora-moveit itself is not changed.
 - On the contract (this version, with dora-moveit 302acb1 and d484024): dora-moveit's L1 conformance checks pass on
   the fake arm started at `home`, on the fake arm started at the real arm's rest reading (joints 2 and 3 at -0.022, on
   their hard stops), and in simulation; the fake dataflow from that rest reading moves 5/5 and passes the stop / estop
-  / release probe (see [L1 conformance](#l1-conformance)). On the real arm the contract node has not run yet: steps
-  P5-P8 below.
+  / release probe (see [L1 conformance](#l1-conformance)). On the real arm (2026-12-03, node `99e470e`, dora-moveit
+  `d484024`): **L1 PASS** with arrival tolerance 0.04 (`--set arrival_tolerance=0.04`), all eight scenarios in one
+  run; full-size moves through the gate 5/5 within 0.0104 rad and the stop / estop / release probe PASS (P5-P8,
+  [results](#p5-p8-results-2026-12-03)).
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -514,6 +516,28 @@ P7, run by run:
 | full run | all 8 | The eight scenarios one after the other, all powered, each started by Enter (about 1-2 minutes of motion, plus the pauses), each from where the previous one left joint 1 and the wrist. Before each Enter: the checks of `--confirm-each` above. The next scenario's start reads the motors by sending disable, which switches off motors that were left damping: that is why the arm must rest, and the 48 V must have been cycled, before Enter. This run's `report.json` (with `"confirm_each": true`) is the real-arm L1 record |
 
 Records of the real-arm steps go to `build/real/<step>/` (`build/` is not in git) and into this README.
+
+#### P5-P8 results (2026-12-03)
+
+All on the real B601-RS, dora-moveit `d484024`. The node code of each row is named; the L1 record is the full run.
+Every powered run ended with the arm lowered onto its stops (or already there) and `motors disabled`, unless the
+row says otherwise; no `WARNING` line and no traceback in any of them.
+
+| Step | Node code | Result |
+|---|---|---|
+| P5 read | `fb74385` | PASS: six joints, rest j2 -0.0226 / j3 0.0000, `enabled=False`, no fault, 28 C |
+| P6 A1 | `fb74385`, then `2462c73` | First FAIL: 0.0077 rad (joint 4) in 3 s, the enable settle under full gravity feedforward (0.0008 with feedforward off). Fixed: feedforward ramps in from the first motion. Then PASS 0.0008 |
+| P6 A2 | `2462c73` | PASS: `arm_joint_state` p95 21.0 ms (limit 70), `arm_status` longest 112 ms (limit 300) |
+| P7 A3 | `2462c73`, `22e2f4a`, then `95f0a48` | First run PASS but the exit **dropped the arm** (damped, then disabled while lifted: friction held it "still"). Fixed: powered lowering onto the stops, disable only at rest; then joint 4 fell 0.555 rad after disable, fixed by `rest_pose` joint4 0. Then PASS 0.0113, lowered in 4.0 s, nothing moved after disable |
+| P7 A4, A5 | `95f0a48` | PASS: expiry 0.159 toward the target, 0.0391 after it; stop confirmed +0.473, holds 0.0004 |
+| P7 A6 | `95f0a48`, then `1586e60` | First 3/4: release stepped the command to the reading, 0.0023 rad (limit 0.002). Fixed: the release keeps the held command. Then 4/4; estop_bad's damped exit sank slowly onto the stops (observed) |
+| P7 A7, A8 | `99e470e` | PASS: limits refused, worst +0.0000 rad; upstream lost, at rest +0.34 s |
+| **P7 full L1** | `99e470e` | **L1 PASS (overridden: arrival_tolerance=0.04)**, 15 checks: A1 0.0008; state p95 20.6 ms; status 112 ms; A3 0.0148; A4 0.159 then 0.0276, at rest +0.43 s; A5 holds 0.0004; A6 latched 0.0008, release held still; A7 refused; A8 at rest +0.30 s. Exits lowered in 1.0-4.0 s, closest to a block limit 0.027 of 0.08 rad |
+| P8 moves | `99e470e` | PASS: `done: 5/5 reached`, worst 0.0104 rad (P4, before the contract: 0.026-0.040); 29 C; Ctrl-C once: `motors disabled` |
+| P8 probe | `99e470e` | PASS: 5/5 (worst 0.0100); `probe: PASS` (stop True; go while estopped False, moved 0.0023; release True; go after release True); `back home True`; 32 C. The exit got a **second Ctrl-C 0.17 s after the first**: dora killed the node before `motors disabled` (motors left in their last frame, the arm at home on its stops); the 48 V was cut by hand |
+
+dora drops at most a few `tick` inputs of `arm` while the node enables (start-up only) and `robot_state` inputs of
+`planning_scene` (it reads once a second): queue-size warnings in the log, not faults.
 
 ## Known limits
 

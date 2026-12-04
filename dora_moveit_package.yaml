@@ -38,5 +38,14 @@ verified:
       (default tolerances); fake dataflow from the rest pose: joint moves 5/5 and stop / estop / release probe
       PASS; real arm: pending (P5-P8)
     report: README.md#l1-conformance
+  # the real arm (P5-P8): every L1 scenario and the dataflow ran on node code 99e470e (the full L1 is the record;
+  # earlier single-scenario runs and their fixes are in the README's results table)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: d484024}   # branch feat/a2-controller-contract (not yet pushed)
+    package_commit: 99e470e
+    date: 2026-12-03
+    levels: >-
+      real B601-RS: L1 PASS (overridden: arrival_tolerance=0.04), all eight scenarios in one run; full-size joint
+      moves through the safety gate 5/5 within 0.0104 rad; stop / estop / release probe PASS
+    report: README.md#p5-p8-results-2026-12-03
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
