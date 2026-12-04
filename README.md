@@ -25,7 +25,7 @@ dora-moveit itself is not changed.
   `d484024`): **L1 PASS** with arrival tolerance 0.04 (`--set arrival_tolerance=0.04`), all eight scenarios in one
   run; full-size moves through the gate 5/5 within 0.0104 rad and the stop / estop / release probe PASS (P5-P8,
   [results](#p5-p8-results-2026-12-03)).
-- Manifest 1.1 (2026-12-04, dora-moveit `dd41976`): the flows are rendered from the manifest (the hand-written ones
+- Manifest 1.1 (2026-12-04, dora-moveit `95d2aab`, in master since PR #9 `c3190f6`): the flows are rendered from the manifest (the hand-written ones
   they replace are compared in [`docs/render-comparison.md`](docs/render-comparison.md)); dora-moveit's
   `run.py check` reaches **L2** (L0 static, L1 on the fake arm, L2 end to end in MuJoCo; see
   [Conformance check](#conformance-check-l0-l2-manifest-11)). The migration ran nothing on the real arm.
@@ -35,7 +35,7 @@ dora-moveit itself is not changed.
 ## Setup
 
 Python 3.10+, a dora-moveit checkout with the dataflow renderer and package manifest 1.1 (`tools/render`,
-`tools/conformance/run.py check`; A3, from dd41976) and at commit **d484024 or later** (arm controller contract 1.0; its executor
+`tools/conformance/run.py check`; A3, master from `c3190f6`, PR #9) and at commit **d484024 or later** (arm controller contract 1.0; its executor
 plans from the hard-stop rest pose (from 302acb1), its L1 judges an arm resting up to 0.05 rad past a limit, its
 L1 runner stops the adapter gracefully on Ctrl-C, SIGTERM or SIGHUP, and `--confirm-each` waits for Enter before
 every scenario: needed for the real-arm L1 steps), and a checkout of the vendor repository
@@ -280,7 +280,10 @@ MUJOCO_HEADLESS=1 $CHECK --level 2 --work build/conformance/default
 $CHECK --level 1 --set arrival_tolerance=0.04 --work build/conformance/l1-0.04
 ```
 
-Results (2026-12-04, this package at `2a6f3a3`, dora-moveit `dd41976`, dora 1.1.0; no hardware):
+Results (2026-12-04, dora 1.1.0, no hardware). The table is from this package at `2a6f3a3`, dora-moveit `dd41976`;
+re-run at this package `bd9fde2`, dora-moveit `95d2aab` (both A3 fix waves; in master since PR #9 `c3190f6`) with
+defaults, `--level 2`: **L2** again, every L0, L1 and L2 check as in the first row (L2: stop confirmed in 0.04 s,
+then 0.0001 rad; dataflow exit 0).
 
 | Run | Level | Notes |
 |---|---|---|

@@ -11,7 +11,7 @@ the record: every difference, and why it is accepted.
 - Hand-written side: `dataflows/<flow>.yml` as on this repository's commit `c92ba0b` (unchanged since before the
   real-arm steps P5-P8, so `b601_rs_real_full.yml` is the flow P8 ran on node `99e470e`).
 - Rendered side: `render.py --package . --workspace build/ws --flow <flow>` with this manifest, dora-moveit
-  `dd41976` (branch `feat/a3-render-conformance`), dora 1.1.0.
+  `dd41976` (branch `feat/a3-render-conformance`, merged into master by PR #9, `c3190f6`), dora 1.1.0.
 - Command: `python <dora-moveit>/tools/render/compare.py dataflows/<flow>.yml build/ws/flows/<flow>/<flow>.gen.yml`
   (hand-written first).
 

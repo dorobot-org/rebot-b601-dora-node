@@ -54,6 +54,16 @@ verified:
   # note (manifest 1.1): the records above ran the hand-written dataflows this package had then; the rendered flows
   # that replace them are compared with those in docs/render-comparison.md. The migration to 1.1 ran nothing on the
   # real arm.
+  # manifest 1.1: rendered flows, dora-moveit's run.py check (A3). No hardware: the real and read flows were
+  # rendered and compared (docs/render-comparison.md), not run
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 95d2aab}   # branch feat/a3-render-conformance, merged into master (PR #9)
+    package_commit: bd9fde2
+    date: 2026-12-04
+    levels: >-
+      run.py check --level 2, contract defaults, no --set: L2 (L0 all nine PASS; L1 PASS on b601_rs_fake;
+      L2 on b601_rs_sim all six PASS: boot still, reach 3/3 within 0.0000 rad, stop confirmed in 0.04 s,
+      estop refuses go(), release, clean shutdown). real arm on the rendered flows: pending
+    report: README.md#conformance-check-l0-l2-manifest-11
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
   adapters:
