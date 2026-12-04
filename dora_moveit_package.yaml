@@ -7,7 +7,7 @@ requires:
   arm_controller_contract: ">=1.0,<2"  # nodes/b601_rs.py is a setpoint-mode adapter behind dora-moveit's arm_gate
 verified:
   # the record below is from the old ports (joint_commands / joint_positions, before contract v1)
-  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: b9c6c36}   # branch docs/hardware-decoupling (not yet pushed)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: b9c6c36}   # branch docs/hardware-decoupling (not merged)
     package_commit: 683183c
     date: 2026-12-02
     levels: >-
@@ -17,7 +17,7 @@ verified:
     report: README.md#bring-up-on-the-real-arm
   # contract v1 (arm controller contract 1.0) on dora-moveit 7cb5778, kept as history (superseded by the next
   # record). package_commit is the commit whose node code ran the L1 checks
-  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 7cb5778}   # branch feat/a2-controller-contract (not yet pushed)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 7cb5778}   # branch feat/a2-controller-contract (not merged)
     package_commit: 86a90ff
     date: 2026-12-03
     levels: >-
@@ -30,7 +30,7 @@ verified:
   # the fake flow ran on 302acb1: the commits between change only the L1 runner's signal handling and prompts and
   # A7 for a start reading past a limit, none of which applies to runs starting inside the limits.
   # package_commit: the node code that ran (later commits change only the README and this file)
-  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: d484024}   # branch feat/a2-controller-contract (not yet pushed)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: d484024}   # branch feat/a2-controller-contract (not merged)
     package_commit: 7633a35
     date: 2026-12-03
     levels: >-
@@ -40,7 +40,7 @@ verified:
     report: README.md#l1-conformance
   # the real arm (P5-P8): every L1 scenario and the dataflow ran on node code 99e470e (the full L1 is the record;
   # earlier single-scenario runs and their fixes are in the README's results table)
-  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: d484024}   # branch feat/a2-controller-contract (not yet pushed)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: d484024}   # branch feat/a2-controller-contract (not merged)
     package_commit: 99e470e
     date: 2026-12-03
     levels: >-
