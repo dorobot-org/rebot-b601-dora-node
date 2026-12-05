@@ -1,7 +1,7 @@
 # Rendered flows against the hand-written ones
 
 From package manifest 1.1 on, this package's dataflows are rendered by dora-moveit's renderer
-(`tools/render/render.py`) from `dora_moveit_package.yaml`; the five hand-written `dataflows/*.yml` and the thin
+(`dora-moveit-render`) from `dora_moveit_package.yaml`; the five hand-written `dataflows/*.yml` and the thin
 wrappers they started (`nodes/{arm_gate,planning_scene,planner,ik_solver,trajectory_executor,mujoco_sim}.py`) are
 deleted. Before deleting them, each hand-written flow was compared with its rendered preset by dora-moveit's
 semantic comparison (`tools/render/compare.py`: nodes matched by id, paths resolved, a thin wrapper of a core node
@@ -95,15 +95,20 @@ ones run every Python node with the interpreter that rendered (`path: <python>`,
 
 ## Reproduce
 
-Render and compare only; never `dora run` a hand-written or rendered real or read flow for this.
+Render and compare only; never `dora run` a hand-written or rendered real or read flow for this. The record above
+used dora-moveit `dd41976` (`tools/render/render.py` and `tools/render/compare.py` in its checkout). With the core
+named in the README ([Core version](../README.md#core-version)) the four flows with the backbone show two more
+differences, the `cartesian_trajectory` wiring that the renderer added after `dd41976`
+(`trajectory_executor: inputs.cartesian_trajectory`, `app: outputs.cartesian_trajectory`; `joint_moves` does not
+use it); `b601_rs_read` is unchanged.
 
 ```bash
 # the hand-written flows and the wrappers they started (only files deleted since; nodes/b601_rs.py stays as it is)
 WRAPPERS="nodes/arm_gate.py nodes/planning_scene.py nodes/planner.py nodes/ik_solver.py nodes/trajectory_executor.py nodes/mujoco_sim.py"
 git checkout c92ba0b -- dataflows $WRAPPERS
 for f in b601_rs_real b601_rs_real_full b601_rs_fake b601_rs_sim b601_rs_read; do
-  python <dora-moveit>/tools/render/render.py --package . --workspace build/ws --flow $f
-  python <dora-moveit>/tools/render/compare.py dataflows/$f.yml build/ws/flows/$f/$f.gen.yml
+  dora-moveit-render --package . --workspace build/ws --flow $f
+  python -m dora_moveit.render.compare_cli dataflows/$f.yml build/ws/flows/$f/$f.gen.yml
 done
 git rm -q --cached dataflows/*.yml $WRAPPERS && rm -f dataflows/*.yml $WRAPPERS   # back to this commit
 ```

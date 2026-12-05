@@ -1,5 +1,5 @@
 # Robot package for dora-moveit (dora-moveit docs/INTEGRATION.md, package manifest 1.1). The dataflows are not
-# hand-written: dora-moveit's renderer (tools/render/render.py) builds them from provides.adapters / apps / flows
+# hand-written: dora-moveit's renderer (dora-moveit-render) builds them from provides.adapters / apps / flows
 # below, with the core's backbone (arm_gate, planning_scene, planner, ik_solver, trajectory_executor) behind the
 # safety gate. README.md "Running" for the commands; docs/render-comparison.md for the check against the
 # hand-written flows they replace.

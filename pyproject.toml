@@ -7,8 +7,25 @@ name = "rebot-b601-rs-dora-node"
 version = "0.1.0"
 license = { text = "Apache-2.0" }
 description = "dora-moveit robot package for the reBot B601-RS arm (RobStride motors over CAN)"
-requires-python = ">=3.10"
-dependencies = ["dora-rs>=1.1,<2", "numpy", "pyyaml", "motorbridge>=0.5,<0.6"]
+requires-python = ">=3.11"
+# dora-moveit from its repository at a fixed commit (README "Core version"); dora-mujoco at the same commit.
+dependencies = [
+    "dora-rs>=1.1,<2",
+    "numpy",
+    "pyyaml",
+    "motorbridge>=0.5,<0.6",
+    "dora-moveit @ git+https://github.com/dora-rs/dora-moveit@8af0f506e0be968044bec47c6719600a1e65ebdc#subdirectory=dora_moveit",
+]
+
+[project.optional-dependencies]
+dev = [
+    "dora-mujoco @ git+https://github.com/dora-rs/dora-moveit@8af0f506e0be968044bec47c6719600a1e65ebdc#subdirectory=dora-mujoco",
+    "dora-rs==1.1.0",        # the dora CLI and the dora-rs Python package must be the same version
+    "dora-rs-cli==1.1.0",
+    "mujoco",
+    "pillow",
+    "pytest",
+]
 
 [tool.setuptools]
 packages = ["b601_rs_node"]
