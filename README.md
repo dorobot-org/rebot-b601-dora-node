@@ -618,7 +618,7 @@ step had its own go.
 
 dora-moveit `b5c59d0` caps the L1 moves at 0.5 rad on a 1.2 s ramp and sizes the expiry step from the velocity
 limits (see [What L1 does](#what-l1-does-with-this-arm-p7)). Re-run on the real B601-RS with this package at
-`526d099` (node code unchanged since `99e470e`), dora 1.1.0, `tools/run_real.sh` for P5, each step its own go.
+`526d099` (node code unchanged since `99e470e`), dora 1.1.0, `tools/run_real.sh` for P5 and P8, each step its own go.
 Every powered run ended with the arm lowered onto its stops (or already there) and `motors disabled`; the failure
 grep printed nothing in any of them.
 
@@ -628,6 +628,8 @@ grep printed nothing in any of them.
 | P7 A3 | PASS: 0.0080 rad from the target (joint 1); joints 2-4 lifted to about +0.5; lowered in 3.2 s, closest to a block limit 0.026 of 0.08 rad |
 | P7 A4 | PASS: 0.181 toward the target (joint 6), then 0.0268 after it (limit 0.05), at rest +0.35 s; lowered in 1.0 s |
 | **P7 full L1** | **L1 PASS (overridden: arrival_tolerance=0.04)**, `--confirm-each`, 15 checks: A1 0.0004; state p95 20.7 ms (max 21.4); status 112 ms; velocity null in all 46 moving states; A3 0.0118; A4 0.179 then 0.0276, at rest +0.37 s; A5 confirmed +0.513 s, holds 0.0008; A6 confirmed +0.512 s, latched 0.0008, release held still, then 0.0087; malformed estop confirmed +0.492 s; A7 refused, worst +0.0004; A8 at rest +0.30 s. Exits lowered in 1.0-3.2 s, closest to a block limit 0.026 of 0.08 rad; `estop_bad` sank onto its stops and disabled. Boot `wall_s` 4.73 s for `length_s` 3.0 (start margin as before) |
+| P8 moves (`b601_rs_real_full`, render id `9035f803f7795ff8`) | PASS: `done: 5/5 reached`, worst 0.0119 rad; the flow now also wires `cartesian_trajectory` (unused by `joint_moves`); one Ctrl-C: `motors disabled`, exit 0, 28 C |
+| P8 probe (`--set APP_PROBE=1`, render id `db048ec290a2915f`) | PASS: 5/5 (worst 0.0115); `probe: PASS` (stop True; go while estopped False, moved 0.0015 rad; release True; go after release True); `back home True`; one Ctrl-C: `motors disabled`, exit 0, 31 C |
 
 **One Ctrl-C press can arrive as several SIGINTs.** The operator's terminal (a terminal emulator with tmux inside)
 sent three SIGINTs about 0.25 s apart for one press in a test, which matches the second Ctrl-C of P8 (+0.17 s) and
