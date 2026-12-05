@@ -650,3 +650,8 @@ dora drops at most a few `tick` inputs of `arm` while the node enables (start-up
 It runs this arm, but for this use: `disconnect()` moves the arm to zero, `connect()` enables the motors, joint
 directions are applied to commands but not to the positions it reads, and a motor that does not answer reads
 as 0. The node uses motorbridge directly with the plugin's IDs, models and gains.
+
+## License
+
+Apache License 2.0 (see [LICENSE](LICENSE)). The vendor URDF and meshes are not part of this repository; they
+stay under the vendor's licence in its own repository.
