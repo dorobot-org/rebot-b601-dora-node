@@ -523,28 +523,31 @@ shows where the start went.
 
 #### What L1 does with this arm (P7)
 
-This follows from the description and dora-moveit's `tools/conformance/arm_l1/scenarios.py`.
+This follows from the description and dora-moveit's `tools/conformance/arm_l1/scenarios.py` (dora-moveit
+`b5c59d0` and later; the 2026-12-03 runs below used `d484024`, whose moves were the uncapped 20 % of each range,
+up to 1.01 rad, on a 2.37 s ramp).
 
 - **The rule.** Each scenario starts from the joints as measured, moved 0.01 rad inside the limits (joints 2 and 3
-  on their stops: 0.01). Each joint moves **20 % of its range toward the middle of its range**:
+  on their stops: 0.01). Each joint moves **20 % of its range toward the middle of its range, but at most
+  0.5 rad** (`OFFSET_CAP_RAD`). On this arm every joint's 20 % is above 0.5, so **every joint moves 0.5 rad**:
 
   | Joint | 1 | 2 | 3 | 4 | 5 | 6 |
   |---|---|---|---|---|---|---|
-  | 20 % of the range (rad) | 1.01 (58 deg) | 0.59 | 0.63 | 0.59 | 0.63 | 0.91 |
+  | Move (rad) | 0.5 (29 deg) | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
   | Middle of the range | 0 | 1.48 | 1.57 | 0.09 | 0 | 0 |
   | Direction from the rest pose | toward 0 (either way) | up | up | toward 0.09 | toward 0 (either way) | toward 0 (either way) |
 
   The direction follows the reading. Joints 1, 5 and 6 have their middle at 0, so a reading a little above 0 moves
-  them the negative way: from a start of +0.01 joint 1 goes to about -1.00, from -0.16 to about +0.85.
-- **How much of that move each scenario makes.** The scenarios share one minimum-jerk ramp of 2.37 s, timed by
-  joint 1: its peak speed is 0.8 rad/s, 0.8 of its description velocity. The other joints peak lower: joints 2-5
-  about 0.47-0.50 rad/s, joint 6 about 0.72 rad/s.
+  them the negative way: from a start of +0.01 joint 1 goes to about -0.49, from -0.16 to about +0.34.
+- **How much of that move each scenario makes.** The scenarios share one minimum-jerk ramp of 1.2 s
+  (`RAMP_MIN_S`; 0.5 rad at 0.8 of joint 1's 1 rad/s would need 1.17 s). **Every joint peaks at about 0.78
+  rad/s**: joints 2 and 3 lift faster than with the 2.37 s ramp (about 0.5 rad/s then).
 
-  | Scenarios | Share of the 20 % move |
+  | Scenarios | Share of the 0.5 rad move |
   |---|---|
   | `follow` | all of it |
   | `stop`, `estop`, `estop_bad`, `upstream` | half, interrupted at peak speed |
-  | `expiry` | a step, stopped by the expiry after 0.4 s: about 0.16 rad on joints 1-3 and 0.24 rad on joints 4-6 |
+  | `expiry` | a step toward a farther target (0.65 rad on joints 1-3, 0.9 rad on joints 4-6: velocity x (0.3 s stream + 0.2 s expiry + 0.1 s) + 0.15 rad), stopped by the expiry after about 0.4 s: about 0.16-0.18 rad on joints 1-3 and 0.18-0.24 rad on joints 4-6 |
   | `boot`, `limits` | none |
 
   `estop` then makes one 0.1 rad move of every joint toward the middle, after the release.
@@ -552,37 +555,25 @@ This follows from the description and dora-moveit's `tools/conformance/arm_l1/sc
   (under power; after `estop_bad` by hand, see the rules). Joint 1 (a vertical axis, no gravity load), joints 5 and 6 stay where the scenario left them, and the
   next scenario plans from there.
 
-  In the full run joint 1 therefore swings both ways. An estimate from the P1 rest reading (joint 1 at -0.16),
-  assuming the damping leaves joint 1 where it is:
-
-  | After | Joint 1 |
-  |---|---|
-  | start | -0.16 |
-  | follow | +0.85 |
-  | expiry | +0.68 |
-  | stop | +0.18 |
-  | estop | -0.23 |
-  | estop_bad | +0.28 |
-  | limits | +0.28 |
-  | upstream | -0.23 |
+  In the full run joint 1 therefore swings both ways, by at most 0.5 rad per scenario: from a start within
+  -0.5..+0.5 it stays within -0.5..+0.5 (the 0.1 rad move after the release in `estop` included).
 
 - **Leave joint 1 and the wrist where they are; do not turn them back by hand between scenarios.**
-  - Every move goes toward the middle by a fixed amount, so whatever the start, joint 1 stays within -1.01..+1.01,
-    joint 6 within -0.91..+0.91 and joint 5 about -0.63..+0.63; joint 4 is back at 0 after every exit (it moves
-    within -0.51..+0.68 in a scenario). Joint 5 can also sag
-    a little under gravity while damped.
+  - Every move goes toward the middle by at most 0.5 rad, so from a start near 0 joints 1, 5 and 6 stay within
+    -0.5..+0.5; joint 4 is back at 0 after every exit (it moves within about -0.5..+0.5 in a scenario). Joint 5 can
+    also sag a little under gravity while damped.
   - Turning them to "near 0" would not make the direction predictable: the sign of a reading a few hundredths from
     0 decides it.
   - Turning them would put hands in the arm's reach between powered runs.
-  - **Keep the space free** for joint 1 to swing 1.01 rad (58 deg) either side of 0, with the arm lifted, and for
+  - **Keep the space free** for joint 1 to swing 0.5 rad (29 deg) either side of 0, with the arm lifted, and for
     the wrist ranges above.
 
 P7, run by run:
 
 | Run | Scenarios | What the arm does (from where it starts) |
 |---|---|---|
-| `--only A3` | follow | The full 20 % move (joints 2 and 3 lift about 0.6 rad, joint 1 up to 1.01 rad toward 0), holds 1.2 s, then the exit brings joints 2 and 3 onto their stops and joint 4 to 0 under power (about 4 s, peak 0.3 rad/s; joints 1, 5 and 6 stay), damps briefly and disables. Real arm 2026-12-03 (22e2f4a): lowered in 4.0 s, largest error 0.025 rad, no drop; joint 4 then swung down after the disable (fixed: joint 4 is a rest joint) |
-| `--only A4` | expiry | A step toward the same target, streamed 0.3 s: the command accelerates (2 rad/s^2 joints 1-3, 3 rad/s^2 joints 4-6) for about 0.4 s and stops when the last setpoint expires: about 0.16 rad on joints 1-3, 0.24 rad on joints 4-6 (fake arm: 0.17 and 0.25) |
+| `--only A3` | follow | The full move (every joint 0.5 rad: joints 2 and 3 lift 0.5 rad, joint 1 turns 0.5 rad toward 0) in 1.2 s, holds 1.2 s, then the exit brings joints 2 and 3 onto their stops and joint 4 to 0 under power (about 3 s, peak 0.3 rad/s; joints 1, 5 and 6 stay), damps briefly and disables. Real arm 2026-12-04: lowered in 3.2 s, no drop |
+| `--only A4` | expiry | A step toward a farther target (0.65 / 0.9 rad), streamed 0.3 s: the command accelerates (2 rad/s^2 joints 1-3, 3 rad/s^2 joints 4-6) for about 0.4 s and stops when the last setpoint expires: about 0.16-0.18 rad on joints 1-3, 0.18-0.24 rad on joints 4-6 (real arm 2026-12-04: 0.181 rad on joint 6) |
 | `--only A5` | stop | Half the move, stopped at peak speed; holds 1.2 s; exit: lowered onto the stops, then disabled |
 | `--only A6` | estop, estop_bad | **Two scenarios, two lifts and two exits** (estop: lowered; estop_bad: left damping, see its end), each scenario after its own Enter. estop: half the move, estop at peak speed (the arm stops in place, B1, and stays while 1 s of further commands are dropped), release, then a 0.1 rad move of every joint toward its middle, held 1.2 s. estop_bad: the same up to the estop (sent as bytes that are not JSON), ends 0.2 s after it is confirmed, **still latched: no lowering**: the damped arm stays lifted (`arm not at rest on its stops`: support the arm, lower it by hand, cut the 48 V, switch it on again) or, if it sinks, ends `arm still sinking after 8 s` or, on its stops, `motors disabled` |
 | `--only A7` | limits | One setpoint stream with joint 2 at -0.1 (0.1 past its lower limit), the others where they are: refused as a whole (`setpoint_refused:limits`), **no motion** |
@@ -593,7 +584,8 @@ Records of the real-arm steps go to `build/real/<step>/` (`build/` is not in git
 
 #### P5-P8 results (2026-12-03)
 
-All on the real B601-RS, dora-moveit `d484024`. The node code of each row is named; the L1 record is the full run.
+All on the real B601-RS, dora-moveit `d484024` (20 % moves of up to 1.01 rad on a 2.37 s ramp; for the re-run with
+the 0.5 rad moves see [L1 re-run](#l1-re-run-on-dora-moveit-b5c59d0-2026-12-04)). The node code of each row is named; the L1 record is the full run.
 Every powered run ended with the arm lowered onto its stops (or already there) and `motors disabled`, unless the
 row says otherwise; no `WARNING` line and no traceback in any of them.
 
@@ -621,6 +613,21 @@ step had its own go.
 | Read | `b601_rs_read` (`50cd800b86c33075`) | PASS: six joints, rest j2 -0.0211 / j3 -0.0008, `enabled=False`, no fault, 24 C; `read only: the motors were never enabled` |
 | Small moves | `b601_rs_real` (`15c4f1b2b555ec4e`, `APP_SCALE` 0.1) | PASS: `done: 5/5 reached`, worst 0.0135 rad, no fault or estop. The exit did not lower: a second SIGINT 0.21 s after the first made dora kill the node before it lowered and disabled (the arm held at home; the 48 V was cut). See below |
 | Full moves + probe | `b601_rs_real_full` with `--set APP_PROBE=1` (`bc9320b21efabcbb`) | PASS: `done: 5/5 reached`, worst 0.0119 rad (P8: 0.0104); `probe: PASS` (stop True; go while estopped False, moved 0.0019 rad; release True; go after release True); `back home True`; one Ctrl-C: `motors disabled`, exit 0, 32 C. An earlier attempt was stopped by a Ctrl-C at the last home, before the probe: `probe: ABORTED (the gate is not latched)`, no release sent, `motors disabled` |
+
+#### L1 re-run on dora-moveit `b5c59d0` (2026-12-04)
+
+dora-moveit `b5c59d0` caps the L1 moves at 0.5 rad on a 1.2 s ramp and sizes the expiry step from the velocity
+limits (see [What L1 does](#what-l1-does-with-this-arm-p7)). Re-run on the real B601-RS with this package at
+`526d099` (node code unchanged since `99e470e`), dora 1.1.0, `tools/run_real.sh` for P5, each step its own go.
+Every powered run ended with the arm lowered onto its stops (or already there) and `motors disabled`; the failure
+grep printed nothing in any of them.
+
+| Step | Result |
+|---|---|
+| P5 read (`b601_rs_read`, render id `067d02f3ea3e8b8d`) | PASS: six joints, rest j2 -0.0199 / j3 -0.0004, `enabled=False`, no fault, 28 C; `read only: the motors were never enabled` |
+| P7 A3 | PASS: 0.0080 rad from the target (joint 1); joints 2-4 lifted to about +0.5; lowered in 3.2 s, closest to a block limit 0.026 of 0.08 rad |
+| P7 A4 | PASS: 0.181 toward the target (joint 6), then 0.0268 after it (limit 0.05), at rest +0.35 s; lowered in 1.0 s |
+| **P7 full L1** | **L1 PASS (overridden: arrival_tolerance=0.04)**, `--confirm-each`, 15 checks: A1 0.0004; state p95 20.7 ms (max 21.4); status 112 ms; velocity null in all 46 moving states; A3 0.0118; A4 0.179 then 0.0276, at rest +0.37 s; A5 confirmed +0.513 s, holds 0.0008; A6 confirmed +0.512 s, latched 0.0008, release held still, then 0.0087; malformed estop confirmed +0.492 s; A7 refused, worst +0.0004; A8 at rest +0.30 s. Exits lowered in 1.0-3.2 s, closest to a block limit 0.026 of 0.08 rad; `estop_bad` sank onto its stops and disabled. Boot `wall_s` 4.73 s for `length_s` 3.0 (start margin as before) |
 
 **One Ctrl-C press can arrive as several SIGINTs.** The operator's terminal (a terminal emulator with tmux inside)
 sent three SIGINTs about 0.25 s apart for one press in a test, which matches the second Ctrl-C of P8 (+0.17 s) and
