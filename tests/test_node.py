@@ -208,7 +208,7 @@ def test_node_speaks_the_contract(monkeypatch, tmp_path):
     last = states[-1][1].chains[CHAIN]
     assert last.names == NAMES and last.velocity is None
     assert list(last.position) == pytest.approx(target, abs=1e-6)
-    assert all(s.contract == "1.0" and s.mode == "setpoint" and s.enabled for _, s in statuses)
+    assert all(s.contract == "1.1" and s.mode == "setpoint" and s.enabled for _, s in statuses)
     assert any(s.estop is not None and s.estop.reason == "op" for _, s in statuses)
     final = statuses[-1][1]
     assert final.estop is None and final.release.id == "r1" and final.release.state == "done"

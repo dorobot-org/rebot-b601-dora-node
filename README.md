@@ -33,6 +33,10 @@ dora-moveit itself is not changed.
 - Core from git (2026-12-05, dora-moveit `8af0f50` installed by `pyproject.toml`, no checkout; see
   [Core version](#core-version)): without hardware the 230 tests pass, the conformance check reaches **L2** again,
   L1 at arrival 0.04 passes, and so does the fake arm from the hard stops. Not yet run on the real arm with this core.
+- Core 1.1 (2026-12-06, dora-moveit `20c51e6`: arm controller contract 1.1, arm_api 1.0): the node keeps contract
+  1.1 without a gripper and reports `contract: "1.1"` (one test pinned "1.0"); without hardware the 230 tests pass,
+  the conformance check reaches **L2** and L1 at arrival 0.04 passes. Neither the fake arm from the hard stops nor the
+  real arm has run on this core.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -81,7 +85,8 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 
 `pyproject.toml` installs dora-moveit (a dependency of the node) and dora-mujoco (the `dev` extra: the simulation
 flow, L1 in simulation and L2) from [dora-rs/dora-moveit](https://github.com/dora-rs/dora-moveit) at commit
-`8af0f506e0be968044bec47c6719600a1e65ebdc`. That commit has everything this package uses: arm controller contract 1.0, package
+`20c51e68f89b29a6400ee54535d83215085813ad`. That commit has everything this package uses: arm controller contract 1.1 (this
+node declares no gripper, so it reports `contract: "1.1"` and no `end_effector`), package
 manifest 1.1 and its renderer (`dora-moveit-render`), the conformance checks (`dora-moveit-check`), and the L1
 runner (`python -m dora_moveit.conformance.arm_l1.run`) with `--confirm-each`, its graceful stop of the adapter on
 Ctrl-C, SIGTERM or SIGHUP, and exactly one SIGINT to `dora run` even when the runner itself is killed (see
@@ -321,6 +326,12 @@ as in the first row (`static.core_untouched` PASS on the installed core; L2 stop
 0.0001 rad; dataflow exit 0, 15 s). `--set arrival_tolerance=0.04`, `--level 1`: **L1 PASS (overridden:
 arrival_tolerance=0.04)**. The fake arm from the hard stops (`$L1` as in [L1 conformance](#l1-conformance), with
 `--env B601_FAKE_START=0,-0.022,-0.022,0,0,0`): **L1 PASS**, A7 judged beyond the rest reading as before.
+
+Re-run 2026-12-06 with dora-moveit installed from git at `20c51e6` (`core_commit_source: direct_url`), dora 1.1.0, no
+hardware. Defaults, `--level 2`: **L2**, every L0, L1 and L2 check as in the first row; the four gripper checks
+`E1`-`E4` SKIP (the node declares no end effector); L2 stop confirmed in 0.04 s, then 0.0001 rad; dataflow exit 0,
+15 s. `--set arrival_tolerance=0.04`, `--level 1`: **L1 PASS (overridden: arrival_tolerance=0.04)**. The fake arm
+from the hard stops was not re-run on this core.
 
 Render ids depend on the absolute paths and the interpreter of the machine that renders, so they identify these
 runs, not a flow in general (`render.json` next to each `.gen.yml`).
