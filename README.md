@@ -9,7 +9,7 @@ dora-moveit itself is not changed.
 | | |
 |---|---|
 | Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml) (manifest 1.1): needs `arm_description >=1.0,<2`, `port_types >=2.0,<3`, `arm_controller_contract >=1.0,<2`; declares the adapters, apps and flows below |
-| Arm description | [`arms/b601_rs.arm.yaml`](arms/b601_rs.arm.yaml), generated from the vendor URDF |
+| Arm description | [`arms/b601_rs.arm.yaml`](arms/b601_rs.arm.yaml), generated from the vendor URDF; named poses `home` and `ready` (the start pose for relative moves, see [arm_api](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)) |
 | Hardware config | [`config/b601_rs.hw.yaml`](config/b601_rs.hw.yaml): CAN channel, motor IDs and models, MIT gains, joint directions, fault thresholds |
 | Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py): a setpoint-mode adapter behind dora-moveit's safety gate `arm_gate` |
 | Dataflows | rendered, not hand-written (see [Running](#running)): the manifest's flows `b601_rs_sim` (MuJoCo), `b601_rs_fake` (the node on an ideal fake arm), `b601_rs_read` (the real arm, read only), `b601_rs_real` and `b601_rs_real_full` (the real arm, small and full moves). [`docs/render-comparison.md`](docs/render-comparison.md): the rendered flows against the hand-written ones they replace |
@@ -37,6 +37,11 @@ dora-moveit itself is not changed.
   1.1 without a gripper and reports `contract: "1.1"` (one test pinned "1.0"); without hardware the 230 tests pass,
   the conformance check reaches **L2** and L1 at arrival 0.04 passes. Neither the fake arm from the hard stops nor the
   real arm has run on this core.
+- arm_api (2026-12-06, the same core): the named pose `ready` (the start pose for relative moves; at `home` joints 2
+  and 3 are on their lower limits), with the 231 tests and the conformance check at **L2** (its reach now includes
+  `ready`); dora-moveit's `builtin:arm_command` drives the fake arm and MuJoCo through arm_api, directly and through
+  moveit-arm-dora-node 0.2.0 ([arm_api](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). Not yet on the
+  real arm.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -140,6 +145,53 @@ a hardware fault damps until the operator releases it).
 Wiring of every flow: `trajectory_executor/setpoint_out -> arm_gate -> arm/joint_setpoint`, and the app's stop,
 estop and release requests through the same gate; the arm's `arm_joint_state` and `arm_status` feed the gate, the
 executor, the planning scene, the IK solver and the app. Nothing reaches the arm except through `arm_gate`.
+
+### Commanding the arm through arm_api (fake arm and MuJoCo)
+
+dora-moveit's `builtin:arm_command` app serves the arm command interface, arm_api 1.0 (dora-moveit's
+`docs/ARM_API.md`), on two loopback UDP ports: the app port for programs (the `dora-moveit-arm` CLI, or
+moveit-arm-dora-node, the SPEC node an Octos bridge talks to) and the operator port for the people at the robot (the
+only port that can release an emergency stop). The app is not part of this package, so it is added when rendering;
+a flow preset of this manifest can name only this package's apps:
+
+```bash
+# the fake arm; for MuJoCo: --adapter b601_rs_sim --name b601_rs_command_sim, and MUJOCO_HEADLESS=1 on dora run
+dora-moveit-render --package . --package builtin:arm_command --workspace build/ws \
+    --adapter b601_rs_fake --app arm_command --name b601_rs_command_fake \
+    --set ARM_API_OPERATOR_PORT=19988 --set ARM_API_APP_PORT=19989
+dora run build/ws/flows/b601_rs_command_fake/b601_rs_command_fake.gen.yml
+# in another shell of the same venv
+dora-moveit-arm --port 19989 move_named ready --wait 30
+dora-moveit-arm --port 19989 move_relative 0 0.05 0 --wait 30    # DX DY DZ (m), base frame: 5 cm left
+dora-moveit-arm --port 19989 estop --reason test
+dora-moveit-arm --port 19988 release                             # the operator port only
+dora-moveit-arm --port 19989 move_named home --wait 30
+```
+
+The fake and MuJoCo flows use ports 19988 and 19989, so a program aimed at arm_api's default ports (9988 and 9989)
+never reaches a simulated arm by mistake, nor a program meant for a simulated arm the real one.
+
+**Start relative moves at `ready`, not at `home`.** At `home` (all joints 0: the arm folded, the tool level and
+pointing forward, about 0.30 m forward and 0.22 m up in the base frame) joints 2 and 3 sit on their lower limits, so
+a move down or back has no solution (`ik_limits`). `ready` (joints 0, 0.52, 0.36, 0.16, 0, 0: `home` moved 4 cm
+forward and 8 cm up, the tool still level) has room for 5 cm in every direction; from it 10 cm left, right, up and
+forward plan too, 10 cm down or back do not. arm_api refuses a single relative move longer than 0.10 m
+(`step_too_long`). Base frame: +x forward, +y left, +z up. Each relative move starts from the measured pose, so a
+long series drifts by a millimetre or two; `move_named ready` starts again from the pose itself.
+`tests/test_description.py` checks `ready` with dora-moveit's IK: 5 cm in each of the six directions, the tool
+orientation kept within 0.5°, no joint changing by more than 0.4 rad.
+
+Results (2026-12-06, dora-moveit `20c51e6`, no hardware): on the fake arm and in MuJoCo, `home`, `ready`, then
+5 cm out and back in each of the six directions and `home` again all ended `SUCCEEDED`, each move within 0.5 mm of
+its target, the largest joint change 0.35 rad. Through moveit-arm-dora-node 0.2.0's SPEC verbs on the fake arm:
+`home`, `ready`, 5 cm left, 10 cm right, 5 cm left, 5 cm up, 10 cm down, 5 cm up, a `dry_run` that does not move,
+a 20 cm move refused (`step_too_long`), the gripper refused (`no_end_effector`), `motion.stop` mid-move (the move
+ends canceled), `robot.estop` (the next move is refused) and the release on the operator port.
+
+Not yet: a command flow on the real arm. It waits for a workspace box (`ARM_COMMAND_WORKSPACE`) whose floor is
+measured on the arm (the gripper tip on the table by hand, the tool height read with the motors off, plus 3 cm), and
+for a check on the arm that `ready` is clear of the table and the mount. The gripper is not driven
+([Known limits](#known-limits)).
 
 ## The node
 
