@@ -1,5 +1,6 @@
-"""The dora node: build_controller (which bus, whether the motors are powered, the joint-name check) and the
-contract ports (tick, joint_setpoint, stop, estop, release -> arm_joint_state, arm_status) on a stub dora Node."""
+"""The dora node: build_controller (which bus, whether the motors are powered, the joint-name check, the gripper)
+and the contract ports (tick, joint_setpoint, stop, estop, release, end_effector -> arm_joint_state, arm_status) on
+a stub dora Node."""
 
 from pathlib import Path
 
@@ -15,6 +16,7 @@ def test_default_is_motorbridge_and_read_only():
     arm, enable = build_controller({})
     assert isinstance(arm.bus, MotorBridgeBus)
     assert enable is False
+    assert arm.gripper is None and arm.bus.has_gripper is False
 
 
 def test_fake_bus_enabled_only_by_exactly_1():
@@ -67,21 +69,108 @@ def test_gravity_feedforward_on_by_default():
     assert build_controller({"B601_BUS": "fake", "B601_GRAVITY": "0"})[0].gravity is None
 
 
-def _fake_arm(monkeypatch, enable=True, start=None):
-    """build_controller on the fake bus (motors on unless ``enable`` False), on a fake clock (close() damps until
-    still)."""
+# ---------------------------------------------------------------- the gripper (motor 7): B601_GRIPPER
+
+def _never(*args, **kwargs):
+    pytest.fail("the real bus (motorbridge) was built or opened")
+
+
+def _hw_file(tmp_path, edit):
+    """The repository's hardware config, its parsed YAML changed by ``edit``, as a file."""
+    import yaml
+
+    data = yaml.safe_load((REPO / "config" / "b601_rs.hw.yaml").read_text())
+    edit(data)
+    path = tmp_path / "hw.yaml"
+    path.write_text(yaml.safe_dump(data))
+    return str(path)
+
+
+def test_gripper_env_builds_the_gripper():
+    from b601_rs_node.gripper import GripperMotor
+
+    arm, enable = build_controller({"B601_BUS": "fake", "B601_ENABLE": "1", "B601_GRIPPER": "1"})
+    assert isinstance(arm.gripper, GripperMotor) and arm.gripper.bus is arm.bus and arm.bus.has_gripper
+    assert arm.gripper.cfg == arm.hw.gripper and arm.gripper.period == pytest.approx(1.0 / arm.hw.control_hz)
+    arm.start(enable=enable)
+    assert arm.gripper.opening == 1.0  # the fake gripper starts fully open
+
+
+@pytest.mark.parametrize("value", [None, "0", "", "true", "yes", "on"])
+def test_no_gripper_by_default(value):
+    env = {"B601_BUS": "fake"} if value is None else {"B601_BUS": "fake", "B601_GRIPPER": value}
+    arm, _ = build_controller(env)
+    assert arm.gripper is None and arm.bus.has_gripper is False
+
+
+@pytest.mark.parametrize("bus", [{}, {"B601_BUS": "fake"}])  # {}: the default, the real bus (never opened)
+def test_gripper_needs_a_config_section(tmp_path, monkeypatch, bus):
+    monkeypatch.setattr(MotorBridgeBus, "open", _never)
+    hw = _hw_file(tmp_path, lambda d: d.pop("gripper"))
+    with pytest.raises(ValueError, match="no gripper section"):
+        build_controller({**bus, "B601_GRIPPER": "1", "B601_HW_CONFIG": hw})
+
+
+def test_uncalibrated_gripper_refused_on_the_real_bus(monkeypatch):
+    # the repository config says calibrated: false until bring-up P9: refused before the bus is built or opened
+    monkeypatch.setattr(MotorBridgeBus, "__init__", _never)
+    monkeypatch.setattr(MotorBridgeBus, "open", _never)
+    with pytest.raises(RuntimeError, match="calibrated") as err:
+        build_controller({"B601_GRIPPER": "1"})
+    assert "P9" in str(err.value)
+
+
+def test_calibrated_gripper_is_built_on_the_real_bus(tmp_path, monkeypatch):
+    monkeypatch.setattr(MotorBridgeBus, "open", _never)  # built, not opened (only arm.start opens it)
+    hw = _hw_file(tmp_path, lambda d: d["gripper"].update(calibrated=True))
+    arm, enable = build_controller({"B601_GRIPPER": "1", "B601_HW_CONFIG": hw})
+    assert isinstance(arm.bus, MotorBridgeBus) and arm.bus.has_gripper and arm.gripper is not None
+    assert enable is False
+
+
+def test_fake_gripper_object_from_the_environment():
+    from b601_rs_node.bus import GRIPPER
+
+    arm, enable = build_controller({"B601_BUS": "fake", "B601_ENABLE": "1", "B601_GRIPPER": "1",
+                                    "B601_FAKE_GRIPPER_OBJECT": "0.4"})
+    arm.start(enable=enable)
+    g = arm.hw.gripper
+    arm.bus.send_mit(GRIPPER, g.to_motor(0.0), 0.0, g.kp_max, g.kd, 0.0)  # close fully ...
+    arm.bus.poll()
+    assert g.to_opening(arm.bus.gripper_motor_pos()) == pytest.approx(0.4)  # ... stopped by the object
+
+
+@pytest.mark.parametrize("value", ["0", "1", "x", "nan", "-0.2", "1.5"])
+def test_fake_gripper_object_must_be_an_opening_inside_0_1(value):
+    with pytest.raises(ValueError, match="B601_FAKE_GRIPPER_OBJECT"):
+        build_controller({"B601_BUS": "fake", "B601_GRIPPER": "1", "B601_FAKE_GRIPPER_OBJECT": value})
+
+
+@pytest.mark.parametrize("bus", [{}, {"B601_BUS": "fake"}])  # the real bus; the fake one without the gripper
+def test_fake_gripper_object_ignored_without_the_fake_gripper(monkeypatch, capsys, bus):
+    monkeypatch.setattr(MotorBridgeBus, "open", _never)
+    arm, _ = build_controller({**bus, "B601_FAKE_GRIPPER_OBJECT": "0.4"})
+    assert arm.gripper is None
+    assert "B601_FAKE_GRIPPER_OBJECT" in capsys.readouterr().err  # said so, not silently
+
+
+def _fake_arm(monkeypatch, enable=True, start=None, silent=()):
+    """build_controller on the fake bus (motors on unless ``enable`` False) with the rest of the node's environment
+    (e.g. ``B601_GRIPPER``), on a fake clock (close() damps until still): the node's own clock when it is a fake one.
+    ``silent``: motors (``GRIPPER`` for motor 7) that give no feedback."""
     from conftest import FakeClock
 
     import b601_rs_node.node as node_mod
 
     real = node_mod.build_controller
 
-    def build(env=None, desc=None):
-        arm, on = real({"B601_BUS": "fake", "B601_ENABLE": "1" if enable else ""}, desc)
-        clock = FakeClock()
+    def build(env=None, desc=None, clock=None):
+        arm, on = real({**(env or {}), "B601_BUS": "fake", "B601_ENABLE": "1" if enable else ""}, desc)
+        clock = clock if isinstance(clock, FakeClock) else FakeClock()
         arm.clock, arm.sleep = clock, clock.sleep
         for j, q in zip(arm.hw.joints, start or ()):  # where the fake arm is before the node reads it
             arm.bus.move_by_hand(j, q)
+        arm.bus.silent.update(silent)
         built.append(arm)
         return arm, on
 
@@ -450,3 +539,70 @@ def test_an_error_in_the_event_loop_does_not_lower(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "lowering the arm" not in captured.out
     assert "arm not at rest on its stops" in captured.err
+
+
+# ---------------------------------------------------------------- the gripper on the contract ports
+
+def ee_command(position, id="g1", effort=None):
+    """An ``end_effector`` input as it arrives (UTF-8 JSON in a uint8 array)."""
+    return request("end_effector", _raw(json.dumps({"id": id, "position": position, "effort": effort})))
+
+
+GRIPPER_ENV = {"B601_GRIPPER": "1"}
+CLOSE = [tick() for _ in range(5)] + [ee_command(0.0)] + [tick() for _ in range(100)]  # 1.0 -> 0.0 in about 1 s
+
+
+def test_node_speaks_the_gripper(monkeypatch, tmp_path, capsys):
+    truth = tmp_path / "truth.jsonl"
+    node, arm = run_node(monkeypatch, CLOSE, env={**GRIPPER_ENV, "ARM_TRUTH_LOG": str(truth)})
+    out = capsys.readouterr().out
+    assert "arm controller contract 1.1" in out and "gripper (motor 7)" in out
+    statuses = [s for _, s in outputs(node, "arm_status", decode_status)]
+    assert all(s.end_effector is not None and s.end_effector.kind == "gripper" for s in statuses)
+    first, last = statuses[0].end_effector, statuses[-1].end_effector
+    assert first.state == "idle" and first.position == pytest.approx(1.0)  # the fake gripper starts open
+    assert (last.id, last.state, last.target, last.fault) == ("g1", "reached", 0.0, None)
+    assert last.position == pytest.approx(0.0, abs=0.03)
+    # the truth log: every row carries the measured opening
+    rows = [json.loads(line) for line in truth.read_text().splitlines()]
+    assert len(rows) == len(outputs(node, "arm_joint_state", decode_state))
+    assert all("end_effector" in r for r in rows)
+    assert rows[0]["end_effector"] == pytest.approx(1.0) and rows[-1]["end_effector"] == pytest.approx(0.0, abs=0.03)
+    assert arm.bus.enabled is False  # closed after STOP: the arm at rest, motor 7 disabled with the others
+
+
+def test_gripper_position_alone_is_no_change(monkeypatch):
+    from b601_rs_node.node import STATUS_PERIOD_S
+
+    node, _ = run_node(monkeypatch, CLOSE, env=GRIPPER_ENV)
+    moving = [(t, s.end_effector.position) for t, s in outputs(node, "arm_status", decode_status)
+              if s.end_effector.state == "moving"]
+    times = [t for t, _ in moving]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert len(moving) >= 5
+    assert gaps == pytest.approx([STATUS_PERIOD_S] * len(gaps))  # every 100 ms, not every 20 ms cycle
+    assert moving[-1][1] < moving[0][1] - 0.5  # while the opening went down
+
+
+def test_end_effector_ignored_without_a_gripper(monkeypatch, tmp_path, capsys):
+    truth = tmp_path / "truth.jsonl"
+    events = [tick(), ee_command(0.0), tick(), ee_command(1.0, id="g2"), tick()]
+    node, _ = run_node(monkeypatch, events, env={"ARM_TRUTH_LOG": str(truth)})
+    out = capsys.readouterr().out
+    assert out.count("end_effector ignored") == 1  # one message, not one per command
+    assert "arm controller contract 1.1" in out and "gripper (motor" not in out
+    assert all(s.end_effector is None for _, s in outputs(node, "arm_status", decode_status))
+    assert not any("end_effector" in json.loads(line) for line in truth.read_text().splitlines())
+
+
+def test_silent_gripper_at_start_enables_no_motor(monkeypatch):
+    # Review Focus: B601_GRIPPER=1 with motor 7 silent at start: no motor is enabled, the error names the gripper
+    import b601_rs_node.node as node_mod
+    from b601_rs_node.bus import GRIPPER
+
+    built = _fake_arm(monkeypatch, silent=(GRIPPER,))
+    clock = FakeClock(100.0)
+    with pytest.raises(RuntimeError, match="gripper"):
+        node_mod.main(node_factory=lambda: StubNode([], clock),
+                      env={"B601_BUS": "fake", "B601_ENABLE": "1", **GRIPPER_ENV}, clock=clock, wall=clock)
+    assert built[0].bus.enable_calls == 0 and built[0].bus.enabled is False

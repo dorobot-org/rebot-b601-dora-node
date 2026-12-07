@@ -1,22 +1,25 @@
-"""dora node: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.0
+"""dora node: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.1
 (docs/ARM_CONTROLLER_CONTRACT.md in dora-moveit). It sits behind dora-moveit's safety gate ``arm_gate``.
 
 Inputs:  tick (dora timer, the control cycle: 20 ms), joint_setpoint, stop, estop, release (contract messages from
-         arm_gate)
+         arm_gate), end_effector (a gripper command; with ``B601_GRIPPER=1``, otherwise ignored with one message)
 Outputs: arm_joint_state (each control cycle: the measured positions by chain and joint name, velocity null: the
          motors' reported velocity is wrong in scale and sign), arm_status (at once when it changes, otherwise
-         every STATUS_PERIOD_S)
+         every STATUS_PERIOD_S; with the gripper it carries ``end_effector``, whose measured position alone is no
+         change)
 
-What the arm does is decided by dora-moveit's ``SetpointAdapterCore`` and carried out by ``B601Adapter`` (see
-``b601_rs_node.adapter``). Inputs that cannot be decoded never stop the node: a bad ``joint_setpoint`` is refused
-(``setpoint_refused:format`` or ``:not_finite``), a bad ``stop`` stops (id ``malformed_stop``), a bad ``estop`` is an
-estop (``malformed_estop``), a bad ``release`` is ignored with a message. The end of ``joint_setpoint`` or
-``estop`` (``INPUT_CLOSED``, or the upstream node failed) is a stop with id ``upstream_lost:<port>``.
+What the arm does is decided by dora-moveit's ``SetpointAdapterCore`` (the gripper's by its ``GripperCore``) and
+carried out by ``B601Adapter`` (see ``b601_rs_node.adapter``). Inputs that cannot be decoded never stop the node: a
+bad ``joint_setpoint`` is refused (``setpoint_refused:format`` or ``:not_finite``), a bad ``stop`` stops (id
+``malformed_stop``), a bad ``estop`` is an estop (``malformed_estop``), a bad ``release`` is ignored with a message,
+a bad ``end_effector`` is refused (``end_effector_refused:<reason>``). The end of ``joint_setpoint`` or ``estop``
+(``INPUT_CLOSED``, or the upstream node failed) is a stop with id ``upstream_lost:<port>`` (for the gripper too).
 
 On dora's STOP (or when its inputs end) the node, if nothing is latched, lowers joints 2 and 3 under power onto
 their stops (at most 6 s), then damps the arm until still (at most 8 s in all) and disables the motors only if
 the arm is at rest on its stops; otherwise (not at rest, still sinking, a latch) it leaves them damping (kp 0),
-not disabled. dora 1.1 sends SIGTERM
+not disabled. The gripper keeps its hold through all of it (a move stops where it is; after its own fault it damps)
+and is disabled with the others, only at rest (``ArmController.close``). dora 1.1 sends SIGTERM
 10 s after its STOP and SIGKILL 5 s later; a second Ctrl-C on ``dora run`` kills the node at once.
 
 Environment:
@@ -24,10 +27,16 @@ Environment:
   B601_BUS          "motorbridge" (default) or "fake" (an ideal arm, no hardware)
   B601_FAKE_START   fake arm only: its start pose, 6 comma-separated joint angles in rad (default: the
                     description's home); e.g. "0,-0.022,-0.022,0,0,0", the real arm's rest reading on its hard stops
+  B601_GRIPPER      "1" to drive the gripper (motor 7, the hardware config's ``gripper`` section; on the real bus
+                    only once ``gripper.calibrated`` is true, bring-up P9); anything else: no gripper (default)
+  B601_FAKE_GRIPPER_OBJECT
+                    fake gripper only: an opening in (0, 1) where an object stops it closing (default: none); the
+                    fake gripper starts fully open (1.0)
   B601_HW_CONFIG    hardware config (default: config/b601_rs.hw.yaml in this repository)
   B601_GRAVITY      "0" to send no gravity feedforward (default: feedforward from arms/b601_rs.dynamics.xml)
   ROBOT_DESCRIPTION arm description (default: arms/b601_rs.arm.yaml in this repository)
-  ARM_TRUTH_LOG     optional: the measured positions of every control cycle, for dora-moveit's L1 checks
+  ARM_TRUTH_LOG     optional: the measured positions of every control cycle (with the gripper: its measured
+                    opening too, ``end_effector``), for dora-moveit's L1 checks
 """
 
 import dataclasses
@@ -42,10 +51,12 @@ from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
 from b601_rs_node.console import say
 from b601_rs_node.controller import ArmController
+from b601_rs_node.gripper import GripperMotor
 from b601_rs_node.hwconfig import load_hw_config
 
 REPO = Path(__file__).resolve().parents[1]
 STATUS_PERIOD_S = 0.1  # unchanged arm_status is re-sent this often: the contract's longest gap is 0.2 s
+FAKE_GRIPPER_START = 1.0  # the fake gripper's opening at start: fully open
 
 
 def load_description(env=os.environ):
@@ -68,29 +79,65 @@ def fake_start(value: Optional[str], n: int) -> Optional[Tuple[float, ...]]:
     return q
 
 
-def build_controller(env=os.environ, desc=None):
-    """The hardware layer for ``env`` (bus, power, gravity), with the joint limits of ``desc`` (default: loaded
-    from ``ROBOT_DESCRIPTION``). Returns ``(arm, enable)``."""
-    hw = load_hw_config(Path(env.get("B601_HW_CONFIG", REPO / "config" / "b601_rs.hw.yaml")))
+def fake_gripper_object(value: Optional[str]) -> Optional[float]:
+    """``B601_FAKE_GRIPPER_OBJECT``: the opening in (0, 1) where an object stops the closing fake gripper; unset or
+    empty: None (no object)."""
+    if not value or not value.strip():
+        return None
+    try:
+        opening = float(value)
+    except ValueError:
+        opening = math.nan
+    if not 0.0 < opening < 1.0:  # NaN fails too
+        raise ValueError(f"B601_FAKE_GRIPPER_OBJECT={value!r}: expected an opening in (0, 1) (1 fully open)")
+    return opening
+
+
+def _warn_ignored(name: str, what: str) -> None:
+    print(f"[b601_rs] WARNING: {name} ignored: it sets {what}", file=sys.stderr, flush=True)
+
+
+def build_controller(env=os.environ, desc=None, clock: Callable[[], float] = time.monotonic):
+    """The hardware layer for ``env`` (bus, power, gravity, gripper), with the joint limits of ``desc`` (default:
+    loaded from ``ROBOT_DESCRIPTION``); ``clock``: the node's monotonic clock. Returns ``(arm, enable)``.
+
+    ``B601_GRIPPER=1`` needs the hardware config's ``gripper`` section (``ValueError``) and, on the real bus,
+    ``gripper.calibrated`` true (``RuntimeError``): both checked before the bus is built (or opened)."""
+    hw_path = Path(env.get("B601_HW_CONFIG", REPO / "config" / "b601_rs.hw.yaml"))
+    hw = load_hw_config(hw_path)
     desc = desc if desc is not None else load_description(env)
     joints = desc.chains[0].joints
     if tuple(j.name for j in joints) != hw.joints:
         raise RuntimeError(f"description joints {[j.name for j in joints]} != hardware joints {list(hw.joints)}")
-    if env.get("B601_BUS", "motorbridge") == "fake":
+    fake = env.get("B601_BUS", "motorbridge") == "fake"
+    gripper = env.get("B601_GRIPPER") == "1"
+    if gripper and hw.gripper is None:
+        raise ValueError(f"B601_GRIPPER=1: the hardware config {hw_path} has no gripper section")
+    if gripper and not fake and not hw.gripper.calibrated:
+        raise RuntimeError(f"B601_GRIPPER=1 refused on the real bus: the gripper is not calibrated "
+                           f"(gripper.calibrated: false in {hw_path}); bring-up step P9 calibrates it and sets "
+                           f"calibrated: true")
+    if env.get("B601_FAKE_GRIPPER_OBJECT") and not (fake and gripper):
+        _warn_ignored("B601_FAKE_GRIPPER_OBJECT", "the fake gripper's object only (B601_BUS=fake, B601_GRIPPER=1)")
+    if fake:
         start = fake_start(env.get("B601_FAKE_START"), len(joints))
-        bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"] if start is None else start)
+        obj = fake_gripper_object(env.get("B601_FAKE_GRIPPER_OBJECT")) if gripper else None
+        bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"] if start is None else start,
+                      gripper_start=FAKE_GRIPPER_START if gripper else None, gripper_object=obj)
     else:
         if env.get("B601_FAKE_START"):
-            print("[b601_rs] WARNING: B601_FAKE_START ignored: it sets the fake arm's start pose only "
-                  "(B601_BUS=fake)", file=sys.stderr, flush=True)
-        bus = MotorBridgeBus(hw)
+            _warn_ignored("B601_FAKE_START", "the fake arm's start pose only (B601_BUS=fake)")
+        bus = MotorBridgeBus(hw, gripper=gripper)
     gravity = None
     if env.get("B601_GRAVITY", "1") != "0":
         from b601_rs_node.gravity import GravityModel
 
         gravity = GravityModel(REPO / "arms" / "b601_rs.dynamics.xml")
+    grip = GripperMotor(bus, hw.gripper, hw.max_temperature_c, hw.stale_feedback_ticks, hw.tracking_breach_ticks,
+                        period=1.0 / hw.control_hz) if gripper else None
     arm = ArmController(bus, hw, [j.lower for j in joints], [j.upper for j in joints],
-                        [j.velocity for j in joints], [j.acceleration for j in joints], gravity=gravity)
+                        [j.velocity for j in joints], [j.acceleration for j in joints], gravity=gravity,
+                        clock=clock, gripper=grip)
     return arm, env.get("B601_ENABLE") == "1"
 
 
@@ -101,9 +148,10 @@ class ContractPorts:
                  wall: Callable[[], float] = time.time):
         self.adapter, self.send_output, self.truth = adapter, send_output, truth
         self.clock, self.wall = clock, wall
-        self.last_status = None  # the last status sent, stamp 0
+        self.last_status = None  # the last status sent, stamp 0 (and the gripper's position 0)
         self.last_status_t = -math.inf
         self._last_log = None
+        self._ee_ignored = False  # an end_effector input without a gripper has been reported (once)
 
     def handle(self, event: dict) -> bool:
         """One dora event; ``False`` when the node should end (dora's STOP)."""
@@ -139,6 +187,13 @@ class ContractPorts:
                     print(f"[b601_rs] release ignored: {exc}", flush=True)
                 else:
                     ad.on_release(id, now)
+            elif port == "end_effector":
+                if ad.gripper is not None:
+                    ad.on_end_effector(value, now)  # GripperCore decodes it, or refuses it
+                elif not self._ee_ignored:
+                    print("[b601_rs] end_effector ignored: no gripper (B601_GRIPPER=1 drives motor 7); "
+                          "further ones are ignored silently", flush=True)
+                    self._ee_ignored = True
         elif kind == "INPUT_CLOSED":
             ad.on_upstream_lost(event["id"], now)
         elif kind == "NODE_FAILED":
@@ -154,7 +209,9 @@ class ContractPorts:
         if out is None:  # between control cycles
             return
         state, _ = out
-        self.truth.write(state.stamp, {c: s.position for c, s in state.chains.items()})
+        gripper = self.adapter.arm.gripper
+        self.truth.write(state.stamp, {c: s.position for c, s in state.chains.items()},
+                         end_effector=None if gripper is None else gripper.opening)
         self.send_output("arm_joint_state", encode(state))
 
     def send_status(self, now: float) -> None:
@@ -162,6 +219,8 @@ class ContractPorts:
 
         s = self.adapter.status(now)
         key = dataclasses.replace(s, stamp=0.0)
+        if key.end_effector is not None:  # the gripper's measured position alone is no change: sent every period
+            key = dataclasses.replace(key, end_effector=dataclasses.replace(key.end_effector, position=0.0))
         if key != self.last_status or now - self.last_status_t >= STATUS_PERIOD_S - 1e-9:
             self.send_output("arm_status", encode(s))
             if key != self.last_status:
@@ -194,7 +253,7 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
     from dora_moveit.controller.truth import TruthLog
 
     desc = load_description(env)
-    arm, enable = build_controller(env, desc)
+    arm, enable = build_controller(env, desc, clock=clock)
     ports: Optional[ContractPorts] = None
     adapter: Optional[B601Adapter] = None
     ended = False  # the event loop ended normally (STOP or no more events), not by an exception or interrupt
@@ -205,7 +264,9 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
         node = node_factory()
         ports = ContractPorts(adapter, node.send_output, truth, clock, wall)
         arm.start(enable=enable)
-        print(f"[b601_rs] arm controller contract 1.0, setpoint mode: {desc.name} chain {chain!r}, motors "
+        adapter.start_gripper()  # GripperCore at the opening arm.start measured
+        gripper = "" if arm.gripper is None else f", gripper (motor {arm.gripper.cfg.can_id})"
+        print(f"[b601_rs] arm controller contract 1.1, setpoint mode: {desc.name} chain {chain!r}{gripper}, motors "
               f"{'ENABLED (holding)' if enable else 'NOT enabled (read only)'}", flush=True)
         for event in node:
             if not ports.handle(event):
