@@ -161,9 +161,10 @@ class ContractPorts:
         if out is None:  # between control cycles
             return
         state, _, read_ns = out
+        if read_ns is None:  # not every motor has answered yet: q holds invented values, nothing is published
+            return  # (the core got the update; statuses still go out, so a fault is visible)
         self.truth.write(state.stamp, {c: s.position for c, s in state.chains.items()})
-        if read_ns is not None:  # no complete read yet: nothing to stamp with, the state goes out unstamped
-            state = self.stamper.stamp_state(state, read_ns)
+        state = self.stamper.stamp_state(state, read_ns)
         self.send_output("arm_joint_state", encode(state))
 
     def send_status(self, now: float) -> None:

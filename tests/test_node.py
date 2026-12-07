@@ -460,7 +460,7 @@ def test_an_error_in_the_event_loop_does_not_lower(monkeypatch, capsys):
 
 # ---------------------------------------------------------------- contract 1.2 stamps on ContractPorts
 
-def _ports(enabled=False):
+def _ports(enabled=False, frozen=()):
     """ContractPorts on the fake arm; the arm's frame times and the stamper's clock come from one fake clock."""
     from b601_rs_node.adapter import B601Adapter, make_core
     from b601_rs_node.node import ContractPorts, load_description
@@ -474,6 +474,8 @@ def _ports(enabled=False):
     sent = []
     ports = ContractPorts(adapter, lambda port, value, metadata=None: sent.append((port, value)), TruthLog(None),
                           clock, clock)
+    for j in frozen:
+        arm.bus.freeze(j)  # gives no fresh frame
     arm.start(enable=enabled)
     return ports, clock, sent
 
@@ -532,3 +534,22 @@ def test_status_before_the_first_read_is_stamped_with_the_start():
     ports.handle(request("stop", encode_request("s0")))
     first = _sent(sent, "arm_status", decode_status)[0]
     assert first.source.stamp_mono_ns == start
+
+
+def test_no_joint_state_until_every_motor_has_answered():
+    ports, clock, sent = _ports(frozen=("joint3",))
+    start = ports.start_ns
+    for _ in range(3):
+        clock.sleep(TICK_S)
+        ports.handle(tick())
+    assert _sent(sent, "arm_joint_state", decode_state) == []  # held, no joint seq consumed
+    statuses = _sent(sent, "arm_status", decode_status)
+    assert statuses and all(s.source.stamp_mono_ns >= start for s in statuses)
+    ports.adapter.arm.bus.frozen.clear()  # the motor answers
+    clock.sleep(TICK_S)
+    ports.handle(tick())
+    states = _sent(sent, "arm_joint_state", decode_state)
+    assert [s.source.seq for s in states] == [1]
+    assert states[0].source.stamp_mono_ns >= start
+    seqs = [s.source.seq for s in _sent(sent, "arm_status", decode_status)]
+    assert seqs == list(range(1, len(seqs) + 1))

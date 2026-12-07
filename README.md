@@ -39,7 +39,7 @@ dora-moveit itself is not changed.
   is taken in the poll when its feedback is fresh, a stale motor keeps its old time), `source_instance` and `boot_id`;
   `arm_status` carries the same group stamped with the newest such read time, and `stop.stamp_mono_ns` at the first
   report of each stop id and state. Stamps are taken only for a message that is sent. Until every motor has answered
-  once, a joint state goes out unstamped and a status is stamped with the node's start time. Not run on the real arm.
+  once, no joint state is published and a status is stamped with the node's start time. Not run on the real arm.
 - Core 1.1 (2026-12-06, dora-moveit `20c51e6`: arm controller contract 1.1, arm_api 1.0): the node keeps contract
   1.1 without a gripper and reports `contract: "1.1"` (one test pinned "1.0"); without hardware the 230 tests pass,
   the conformance check reaches **L2** and L1 at arrival 0.04 passes. Neither the fake arm from the hard stops nor the
