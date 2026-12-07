@@ -27,10 +27,11 @@ PERIOD = 1.0 / HW.control_hz
 START = (0.0, 0.2, 0.3, 0.0, 0.0, 0.0)
 
 
-def make(start=START, enabled=True, bus=None, gravity=None, **bus_kw):
+def make(start=START, enabled=True, bus=None, gravity=None, mono_ns=None, **bus_kw):
     clock = FakeClock()
     bus = bus or FakeBus(HW, start_joints=start, **bus_kw)
-    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=gravity, clock=clock, sleep=clock.sleep)
+    kw = {} if mono_ns is None else {"mono_ns": mono_ns}
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, gravity=gravity, clock=clock, sleep=clock.sleep, **kw)
     arm.start(enable=enabled)
     adapter = B601Adapter(arm, make_core(DESC), CHAIN, enabled, wall=clock)
     return bus, arm, adapter, clock
@@ -623,42 +624,118 @@ def test_a_second_release_with_nothing_latched_keeps_the_keep():
 
 # ---------------------------------------------------------------- contract 1.2: frame times (read stamps)
 
-class NsClock:
-    """A monotonic ns clock for the arm's frame times: each call returns the next value of ``times``."""
+class ManualNs:
+    """A CLOCK_MONOTONIC stand-in (ns) that only the test (and TimedBus) moves."""
 
-    def __init__(self, times):
-        self.times = list(times)
+    def __init__(self, now=1_000_000_000):
+        self.now = now
 
     def __call__(self):
-        return self.times.pop(0)
+        return self.now
 
 
-def test_joint_stamp_is_the_oldest_frame():
-    bus, arm, ad, clock = make()
-    arm.mono_ns = NsClock([1000, 1500] + [1500] * 4)  # motor 1 answers at 1000, motor 2 at 1500, the rest later
+class TimedBus(FakeBus):
+    """The fake bus on a ManualNs: each request and MIT frame takes 100 ns to go out, and a poll returns
+    ``POLL_NS`` after it starts (the answers come in meanwhile). It logs when each went out / completed."""
+
+    POLL_NS = 5_000_000
+
+    def __init__(self, ns, start=START, **kw):
+        super().__init__(HW, start_joints=start, **kw)
+        self.ns = ns
+        self.sends, self.requests, self.polls = [], [], []
+
+    def request(self, joint):
+        sent = super().request(joint)
+        if sent:
+            self.requests.append((joint, self.ns.now))
+            self.ns.now += 100
+        return sent
+
+    def send_mit(self, joint, pos, vel, kp, kd, tau):
+        self.sends.append((joint, self.ns.now))
+        self.ns.now += 100
+        super().send_mit(joint, pos, vel, kp, kd, tau)
+
+    def poll(self):
+        self.ns.now += self.POLL_NS
+        super().poll()
+        self.polls.append(self.ns.now)
+
+
+def timed(enabled=True, **kw):
+    ns = ManualNs()
+    bus = TimedBus(ns, **kw)
+    _, arm, ad, clock = make(bus=bus, enabled=enabled, mono_ns=ns)
+    return bus, arm, ad, clock
+
+
+def test_joint_stamp_is_the_send_time_of_the_command_the_frames_answer():
+    bus, arm, ad, clock = timed()
+    hold = bus.sends[-6:]  # enable's hold: the requests this cycle's frames answer
     js, status, read_ns = ad.tick(clock())
-    assert read_ns == arm.q_read_ns == 1000
+    assert read_ns == hold[0][1] == min(t for _, t in hold)  # the oldest frame: joint1, sent first
+    assert ad.q_read_uncertainty_ns == bus.polls[-1] - hold[0][1]  # poll time - send time
+    cycle1 = bus.sends[-6:]  # this cycle's drive: answered in the next read
+    assert cycle1[0][1] >= bus.polls[-1]  # sent after the read
+    clock.sleep(PERIOD)
+    bus.ns.now += 20_000_000
+    js, status, read_ns = ad.tick(clock())
+    assert read_ns == cycle1[0][1] and ad.read_ns == read_ns
+    assert ad.q_read_uncertainty_ns == ad.read_uncertainty_ns == bus.polls[-1] - cycle1[0][1] > 20_000_000
 
 
-def test_stale_frame_keeps_its_time():
-    bus, arm, ad, clock = make(enabled=False)
-    seen = []
-    t = 1000
-    for k in range(6):
-        if k == 2:
-            bus.freeze("joint2")  # joint2 answers no fresh frame from now on
-        if k == 4:
-            bus.frozen.clear()
-        arm.mono_ns = NsClock([t + i for i in range(6)])
-        ad.tick(clock())
-        seen.append(arm.q_read_ns)
+def test_stale_frame_keeps_its_send_time_and_uncertainty():
+    bus, arm, ad, clock = timed()
+    ad.tick(clock())
+    cycle1 = dict(bus.sends[-6:])
+    clock.sleep(PERIOD)
+    ad.tick(clock())  # every motor answered cycle 1
+    poll2 = bus.polls[-1]
+    cycle2 = dict(bus.sends[-6:])
+    bus.freeze("joint4")  # no fresh frame from joint4 from here on
+    for _ in range(2):
         clock.sleep(PERIOD)
-        t += 100
-    # fresh at 1000, 1100 (oldest = the first motor's frame); frozen at k=2,3: joint2 stays at 1101 -> the stamp stays
-    assert seen[0] == 1000 and seen[1] == 1100
-    assert seen[2] == seen[3] == 1101
-    assert seen[4] > seen[3]
-    assert seen == sorted(seen)  # never decreases
+        js, status, read_ns = ad.tick(clock())
+        assert read_ns == cycle1["joint4"]  # joint4's last fresh frame answered cycle 1's command
+        assert ad.q_read_uncertainty_ns == poll2 - cycle1["joint4"]
+    bus.frozen.clear()
+    clock.sleep(PERIOD)
+    js, status, read_ns = ad.tick(clock())
+    assert read_ns > cycle2["joint1"] and ad.read_ns == read_ns  # fresh again: the newest commands
+
+
+def test_read_only_stamp_is_the_send_time_of_the_read_request():
+    bus, arm, ad, clock = timed(enabled=False)
+    n = len(bus.requests)
+    js, status, read_ns = ad.tick(clock())
+    asked = bus.requests[n:]
+    assert [j for j, _ in asked] == list(HW.joints)  # one request per motor, motors off
+    assert read_ns == asked[0][1]
+    assert ad.q_read_uncertainty_ns == bus.polls[-1] - asked[0][1]
+    assert bus.commands == []  # nothing that moves
+
+
+def test_a_failed_send_keeps_the_older_send_time():
+    bus, arm, ad, clock = timed()
+    ad.tick(clock())
+    cycle1 = dict(bus.sends[-6:])
+    real = bus.send_mit
+
+    def failing(joint, *a):
+        if joint == "joint1":
+            raise OSError("bus down")
+        real(joint, *a)
+
+    bus.send_mit = failing
+    clock.sleep(PERIOD)
+    with pytest.raises(OSError):
+        ad.tick(clock())  # read (answers to cycle 1), then the drive fails on joint1
+    bus.send_mit = real
+    clock.sleep(PERIOD)
+    js, status, read_ns = ad.tick(clock())
+    # joint1's frame is fresh on the fake bus, but its last request that went out is cycle 1's
+    assert read_ns == cycle1["joint1"]
 
 
 def test_no_read_time_until_every_motor_has_answered():
@@ -668,9 +745,9 @@ def test_no_read_time_until_every_motor_has_answered():
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
     arm.start(enable=False)
     ad = B601Adapter(arm, make_core(DESC), CHAIN, False, wall=clock)
-    assert arm.q_read_ns is None
+    assert arm.q_read_ns is None and arm.q_read_uncertainty_ns is None
     js, status, read_ns = ad.tick(clock())
-    assert read_ns is None and ad.read_ns is None
+    assert read_ns is None and ad.read_ns is None and ad.read_uncertainty_ns == 0
     bus.frozen.clear()
     js, status, read_ns = ad.tick(clock() + 1.0)
     assert read_ns is not None and ad.read_ns == read_ns

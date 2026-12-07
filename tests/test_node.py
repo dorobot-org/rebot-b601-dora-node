@@ -553,3 +553,23 @@ def test_no_joint_state_until_every_motor_has_answered():
     assert states[0].source.stamp_mono_ns >= start
     seqs = [s.source.seq for s in _sent(sent, "arm_status", decode_status)]
     assert seqs == list(range(1, len(seqs) + 1))
+
+
+def test_stamps_carry_the_read_uncertainty():
+    # motors on (fake bus): the frames of a cycle answer the previous cycle's MIT commands; the stamp is when those
+    # went out and the uncertainty runs to this cycle's poll
+    ports, clock, sent = _ports(enabled=True)
+    for _ in range(4):
+        clock.sleep(TICK_S)
+        ports.handle(tick())
+    states = _sent(sent, "arm_joint_state", decode_state)
+    assert len(states) == 4
+    for k, s in enumerate(states[1:], start=2):  # tick k at 100 + k * TICK_S answers tick k - 1's commands
+        assert s.source.stamp_mono_ns == int(round((100.0 + (k - 1) * TICK_S) * 1e9))
+        assert s.source.uncertainty_ns == int(round(TICK_S * 1e9))
+    clock.sleep(0.005)
+    ports.handle(request("stop", encode_request("s1")))  # a status now: the newest read, with its uncertainty
+    last = _sent(sent, "arm_status", decode_status)[-1]
+    assert last.stop is not None
+    assert last.source.stamp_mono_ns == states[-1].source.stamp_mono_ns
+    assert last.source.uncertainty_ns == states[-1].source.uncertainty_ns == int(round(TICK_S * 1e9))

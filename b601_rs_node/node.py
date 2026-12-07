@@ -164,7 +164,7 @@ class ContractPorts:
         if read_ns is None:  # not every motor has answered yet: q holds invented values, nothing is published
             return  # (the core got the update; statuses still go out, so a fault is visible)
         self.truth.write(state.stamp, {c: s.position for c, s in state.chains.items()})
-        state = self.stamper.stamp_state(state, read_ns)
+        state = self.stamper.stamp_state(state, read_ns, self.adapter.q_read_uncertainty_ns)
         self.send_output("arm_joint_state", encode(state))
 
     def send_status(self, now: float) -> None:
@@ -175,7 +175,10 @@ class ContractPorts:
         if key != self.last_status or now - self.last_status_t >= STATUS_PERIOD_S - 1e-9:
             # the newest measurement's read time: a status sent between ticks never runs ahead of it
             read_ns = self.adapter.read_ns
-            s = self.stamper.stamp_status(s, self.start_ns if read_ns is None else read_ns)
+            if read_ns is None:
+                s = self.stamper.stamp_status(s, self.start_ns)
+            else:
+                s = self.stamper.stamp_status(s, read_ns, self.adapter.read_uncertainty_ns)
             self.send_output("arm_status", encode(s))
             if key != self.last_status:
                 self._log(s)

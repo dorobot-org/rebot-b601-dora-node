@@ -75,6 +75,8 @@ class B601Adapter:
         self._keep: Optional[list] = None
         self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
         self._read_ns: Optional[int] = None  # the newest ``q_read_ns`` produced (never decreases)
+        self._read_unc = 0  # its uncertainty (ns)
+        self._q_unc: Optional[int] = None  # the uncertainty of the ``q_read_ns`` the last ``tick`` returned
 
     # ------------------------------------------------------------ contract inputs
 
@@ -126,18 +128,28 @@ class B601Adapter:
         complete read."""
         return self._read_ns
 
+    @property
+    def read_uncertainty_ns(self) -> int:
+        """The uncertainty of ``read_ns`` (0 before the first complete read)."""
+        return self._read_unc
+
+    @property
+    def q_read_uncertainty_ns(self) -> Optional[int]:
+        """The uncertainty of the ``q_read_ns`` the last ``tick`` returned (None with it)."""
+        return self._q_unc
+
     def tick(self, now: float) -> Optional[Tuple[JointState, ArmStatus, Optional[int]]]:
         """One control cycle if it is due (else ``None``): read, update the core, drive. Returns the state, the
         status and ``q_read_ns`` (the stamp of the state: the oldest frame that makes up ``q``; None until every
-        motor has answered)."""
+        motor has answered); its uncertainty is ``q_read_uncertainty_ns``."""
         if self._last_cycle is not None and now - self._last_cycle < self.gate:
             return None
         self._last_cycle = now
         fault = self._read_fault = self.arm.read(now)
         q = self.arm.q.copy()
-        read_ns = self.arm.q_read_ns
-        if read_ns is not None:
-            self._read_ns = read_ns if self._read_ns is None else max(self._read_ns, read_ns)
+        read_ns, self._q_unc = self.arm.q_read_ns, self.arm.q_read_uncertainty_ns
+        if read_ns is not None and (self._read_ns is None or read_ns >= self._read_ns):
+            self._read_ns, self._read_unc = read_ns, self._q_unc
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:
             self._hw_fault, self._keep = True, None

@@ -4,6 +4,11 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
 
 - ``start(enable=False)`` only reads; ``start(enable=True)`` reads every joint first (any missing: it does not
   enable), then powers the motors and holds the measured position (no motion at start).
+- Frame times (contract 1.2 stamps): a motor answers each request (an MIT frame; with the motors off, the read
+  request) with one status frame. A fresh frame is taken as the answer to the motor's latest request, so its frame
+  time is the ``CLOCK_MONOTONIC`` ns just before that request went out (the position is measured at or after it),
+  with the time to the end of the poll that received it as its uncertainty. This holds while a motor answers before
+  its next request (one control period, 20 ms); a later answer would be stamped up to one period late.
 - ``read(now)`` reads once and judges the feedback: ``"link_lost"`` (a motor missing, or no fresh feedback for
   ``stale_feedback_ticks`` reads in a row), ``"over_temperature:<joint>"`` (above ``max_temperature_c``),
   ``"tracking_error:<joint>"`` (command and measurement further apart than ``max_tracking_error`` for
@@ -72,7 +77,8 @@ class ArmController:
 
         max_acceleration: per joint (rad/s^2), an entry None (or the whole argument None): velocity / FULL_SPEED_S.
         clock, sleep: for ``exit_damp`` only (``read`` and ``drive`` are given ``now``).
-        mono_ns: CLOCK_MONOTONIC ns, the frame times of the motors' feedback (``q_read_ns``).
+        mono_ns: CLOCK_MONOTONIC ns: when each request went out to a motor, and when each poll ended (the frame
+        times of the motors' feedback, ``q_read_ns`` and ``q_read_uncertainty_ns``).
         """
         self.bus, self.hw = bus, hw
         self.gravity = gravity
@@ -108,7 +114,9 @@ class ArmController:
         self._t_drive: Optional[float] = None
         self._stale = np.zeros(n, dtype=int)
         self.mono_ns = mono_ns
-        self._frame_ns: list = [None] * n  # per motor: ns of its newest fresh feedback frame (None: none yet)
+        self._sent_ns: list = [None] * n  # per motor: ns just before its latest request went out (MIT or read)
+        self._frame_ns: list = [None] * n  # per motor: the frame time of its newest fresh answer (None: none yet)
+        self._frame_unc: list = [0] * n  # per motor: that frame time's uncertainty (ns)
         self._breach = 0
         self.exit_error: Optional[BaseException] = None  # the first bus error while damping on exit
         self._ff_on = False  # the gravity feedforward has been started (first track, or start_feedforward)
@@ -116,8 +124,12 @@ class ArmController:
 
     # ---------------------------------------------------------------- reading
     def _poll(self):
-        self.bus.request_all()
+        for i, m in enumerate(self.hw.motors):  # motors off: a read request each (on: the MIT frames sent)
+            t = self.mono_ns()
+            if self.bus.request(m.joint):
+                self._sent_ns[i] = t
         self.bus.poll()
+        poll_ns = self.mono_ns()
         missing = []
         for i, m in enumerate(self.hw.motors):
             st = self.bus.state(m.joint)
@@ -127,8 +139,12 @@ class ArmController:
                 continue
             pos, vel, t_mos, fresh = st
             self._stale[i] = 0 if fresh else self._stale[i] + 1
-            if fresh:  # a stale reading keeps its old frame time: its position is never stamped as fresh
-                self._frame_ns[i] = self.mono_ns()
+            # a fresh frame answers the motor's latest request: measured at or after it went out (the frame time),
+            # received by the end of this poll (its uncertainty). A stale reading keeps its old frame time: its
+            # position is never stamped as fresh.
+            if fresh and self._sent_ns[i] is not None:
+                self._frame_ns[i] = self._sent_ns[i]
+                self._frame_unc[i] = poll_ns - self._sent_ns[i]
             self.q[i] = m.to_joint(pos)
             self.qd[i] = m.direction * vel
             self.temps[i] = t_mos
@@ -137,10 +153,19 @@ class ArmController:
     @property
     def q_read_ns(self) -> Optional[int]:
         """CLOCK_MONOTONIC ns of the oldest feedback frame that makes up ``q`` (contract 1.2 ``arm_joint_state``
-        stamp); None until every motor has given a fresh frame at least once."""
+        stamp): the time its request went out; None until every motor has given a fresh frame at least once."""
         if any(t is None for t in self._frame_ns):
             return None
         return min(self._frame_ns)
+
+    @property
+    def q_read_uncertainty_ns(self) -> Optional[int]:
+        """The uncertainty of ``q_read_ns``: that of the frame that sets it (the oldest; of several as old, the
+        largest), from its request going out to the end of the poll that received it. None with ``q_read_ns``."""
+        oldest = self.q_read_ns
+        if oldest is None:
+            return None
+        return max(u for t, u in zip(self._frame_ns, self._frame_unc) if t == oldest)
 
     def read(self, now: float) -> Optional[str]:
         """Read once. Returns the hardware fault (see the module docstring) or None; ``q`` and ``temps`` updated."""
@@ -509,10 +534,17 @@ class ArmController:
         self._w[clipped] = 0.0
         self.cmd = np.clip(nxt, lo, hi)
 
+    def _send_mit(self, i: int, joint: str, pos: float, vel: float, kp: float, kd: float, tau: float) -> None:
+        """One MIT frame to motor ``i``. The motor answers it with a status frame: the time taken just before is
+        that answer's frame time (kept only if the frame went out)."""
+        t = self.mono_ns()
+        self.bus.send_mit(joint, pos, vel, kp, kd, tau)
+        self._sent_ns[i] = t
+
     def _send_hold(self):
         tau = self._gravity_ff()
-        for m, c, t in zip(self.hw.motors, self.cmd, tau):
-            self.bus.send_mit(m.joint, m.to_motor(c), 0.0, m.kp, m.kd, t)
+        for i, (m, c, t) in enumerate(zip(self.hw.motors, self.cmd, tau)):
+            self._send_mit(i, m.joint, m.to_motor(c), 0.0, m.kp, m.kd, t)
 
     def _gravity_ff(self):
         """Gravity torque at the measured position, per motor (motor direction applied), clipped per motor, times
@@ -529,12 +561,12 @@ class ArmController:
         the remaining motors on their hold or track frame: the interrupted frame is sent again, the rest follow,
         then the interrupt is raised."""
         pending = None
-        for m in self.hw.motors:
+        for i, m in enumerate(self.hw.motors):
             frame = (m.joint, 0.0, 0.0, 0.0, m.kd * self.hw.damp_kd_scale, 0.0)
             try:
-                self.bus.send_mit(*frame)
+                self._send_mit(i, *frame)
             except (KeyboardInterrupt, SystemExit) as e:
                 pending = pending or e
-                self.bus.send_mit(*frame)
+                self._send_mit(i, *frame)
         if pending is not None:
             raise pending
