@@ -631,7 +631,7 @@ from b601_rs_node.gripper import GripperMotor  # noqa: E402
 from dora_moveit.controller.messages import DEFAULTS  # noqa: E402
 
 G = HW.gripper
-KP_DEFAULT = G.kp_min + (G.kp_max - G.kp_min) * G.default_effort  # effort null: 7.5
+KP_DEFAULT = G.kp_min + (G.kp_max - G.kp_min) * G.default_effort  # effort null (the config's default_effort)
 
 
 def make_gripper(opening=1.0, obj=None, enabled=True, start=START, **bus_kw):
@@ -713,7 +713,7 @@ def test_close_on_object_ends_blocked_and_squeezes():
     assert arm.gripper.cmd == pytest.approx(0.4 - G.squeeze, abs=1e-6)  # 0.35
     frames = gripper_frames(bus, n)
     assert len(frames) == 50 and all(opening_of(f) == pytest.approx(0.35, abs=1e-6) for f in frames)
-    assert all(f[3] == pytest.approx(KP_DEFAULT) for f in frames) and KP_DEFAULT == pytest.approx(7.5)
+    assert all(f[3] == pytest.approx(KP_DEFAULT) for f in frames) and G.kp_min < KP_DEFAULT < G.kp_max
 
 
 def test_squeeze_never_passes_the_target():

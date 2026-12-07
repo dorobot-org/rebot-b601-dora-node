@@ -19,10 +19,26 @@ def _write(tmp_path, mutate):
     return path
 
 
-def test_repository_config_has_an_uncalibrated_gripper():
+def test_repository_config_has_the_gripper_measured_at_p9():
+    # bring-up P9 (2026-12-07) on the real B601-RS: calibrated by hand (P9.1), the gains tuned on that stroke
+    # (P9.3). A change here is a new calibration or tuning on the arm: update this test in that commit
     g = load_hw_config(CONFIG).gripper
     assert (g.can_id, g.feedback_id, g.model) == (0x07, 0xFD, "rs-00")
-    assert g.calibrated is False, "bring-up P9 sets calibrated: true on purpose: update this test in that commit"
+    assert g.calibrated is True
+    assert (g.open_pos, g.closed_pos) == (5.9112, -0.0169)
+    assert (g.kp_min, g.kp_max, g.kd, g.default_effort, g.max_speed) == (0.8, 2.0, 0.2, 0.5, 0.8)
+    assert (g.max_lead, g.squeeze) == (0.2, 0.05)
+    stroke = g.open_pos - g.closed_pos
+    assert stroke == pytest.approx(5.928, abs=1e-3)  # 7.55 times the 0.785 rad the Seeed plugin's range gave
+
+    def kp(effort):
+        return g.kp_min + (g.kp_max - g.kp_min) * effort
+
+    # the force bounds, in Nm (kp x opening x stroke): moving at the default effort, held after blocked at it, and
+    # moving at full effort, below the 3 Nm bound set at P9 for the RS-00
+    assert kp(g.default_effort) * g.max_lead * stroke == pytest.approx(1.66, abs=0.005)
+    assert kp(g.default_effort) * g.squeeze * stroke == pytest.approx(0.41, abs=0.01)
+    assert kp(1.0) * g.max_lead * stroke == pytest.approx(2.37, abs=0.005) and kp(1.0) * g.max_lead * stroke < 3.0
     assert g.to_opening(g.open_pos) == pytest.approx(1.0) and g.to_opening(g.closed_pos) == pytest.approx(0.0)
     assert g.to_motor(g.to_opening(0.3)) == pytest.approx(0.3)
 

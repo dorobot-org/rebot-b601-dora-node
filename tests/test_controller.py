@@ -1020,6 +1020,12 @@ def control_cycles(arm, clock, n, joints):
         arm.drive("hold", np.array(joints), clock.t)
 
 
+def cycles_to(opening):
+    """Control cycles of closing from fully open after which the measured opening is ``opening`` (at the config's
+    max_speed; the measurement trails the command by one cycle)."""
+    return 1 + round((1.0 - opening) / (G.max_speed * DT))
+
+
 def close_gripper_to(arm, grip, clock, cycles, joints=LIFTED):
     """The gripper commanded to close (toward 0) from fully open, for ``cycles`` control cycles."""
     grip.move(0.0)
@@ -1158,7 +1164,7 @@ def test_stop_while_closing_holds_through_the_exit(obj):
     # keep closing, it does not open; it is disabled with the other motors, only once the arm is at rest (rule 4)
     bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0, obj=obj, bus_cls=DisableRecordingBus)
     arm.start(enable=True)
-    close_gripper_to(arm, grip, clock, 21 if obj is None else 40)
+    close_gripper_to(arm, grip, clock, cycles_to(0.6) + (0 if obj is None else 19))  # on the object: then pressing
     assert grip.opening == pytest.approx(0.6) and grip.cmd < grip.opening - 0.01  # closing: the command leads
     n = len(bus.commands)
     assert arm.close(lower=True) == "disabled"
@@ -1198,7 +1204,7 @@ def test_arm_not_at_rest_leaves_the_gripper_holding(capsys):
     # still but lifted (friction): the arm is left damping, nothing is disabled, the gripper keeps holding
     bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0)
     arm.start(enable=True)
-    close_gripper_to(arm, grip, clock, 21)
+    close_gripper_to(arm, grip, clock, cycles_to(0.6))
     assert arm.close() == "not_at_rest"
     assert bus.disable_calls == 0 and bus.enabled is True
     assert all(bus.last_kp(j) == 0.0 for j in HW.joints)
@@ -1225,8 +1231,8 @@ def test_interrupted_exit_sends_the_gripper_hold_once_more(capsys):
     # frame; it gets its hold (where measured) once more, after the arm's damp frames, and nothing is disabled
     bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0, bus_cls=InterruptAtBus)
     arm.start(enable=True)
-    close_gripper_to(arm, grip, clock, 21)
-    assert G.to_opening(bus.last_gripper_frame()[0]) == pytest.approx(0.58)  # the last closing frame
+    close_gripper_to(arm, grip, clock, cycles_to(0.6))
+    assert G.to_opening(bus.last_gripper_frame()[0]) == pytest.approx(0.6 - G.max_speed * DT)  # the last closing frame
     bus.at = len(bus.commands) + len(HW.joints) - 1  # the arm's last frame of the exit's first drive
     with pytest.raises(KeyboardInterrupt):
         arm.close(lower=True)
