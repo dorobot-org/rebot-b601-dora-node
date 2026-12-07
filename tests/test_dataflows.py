@@ -41,9 +41,9 @@ def test_the_five_presets():
 def test_arm_inputs_come_only_from_the_gate(name, tmp_path):
     arm = load(name, tmp_path)["arm"]
     inputs = arm["inputs"]
-    assert set(inputs) == ARM_INPUTS
+    assert set(inputs) == ARM_INPUTS | ({"end_effector"} if name == "b601_rs_fake" else set())
     assert inputs["tick"] == "dora/timer/millis/20"
-    for port in ARM_INPUTS - {"tick"}:
+    for port in set(inputs) - {"tick"}:
         assert inputs[port] == f"arm_gate/{port}"
     assert {"arm_joint_state", "arm_status"} <= set(arm["outputs"])
 
@@ -150,6 +150,28 @@ def test_bus_and_enable_are_pinned():
     for name, adapter in load_package(REPO).adapters.items():
         if name != "b601_rs_sim":
             assert {"B601_BUS", "B601_ENABLE"} <= set(adapter.pinned) <= set(adapter.env), name
+
+
+def test_gripper_wired_only_on_the_fake_arm(tmp_path):
+    # the fake adapter declares end_effector: {kind: gripper}; the real, real-full and read flows (B601_GRIPPER=0)
+    # have no end_effector input; b601_rs_sim is dora-mujoco, not this node
+    assert load("b601_rs_fake", tmp_path)["arm"]["inputs"]["end_effector"] == "arm_gate/end_effector"
+    for name in REAL + ["b601_rs_read"]:
+        assert "end_effector" not in load(name, tmp_path)["arm"]["inputs"], name
+
+
+@pytest.mark.parametrize("name,value", [("b601_rs_fake", "1"), ("b601_rs_real", "0"), ("b601_rs_real_full", "0"),
+                                        ("b601_rs_read", "0")])
+def test_gripper_env_pinned(name, value, tmp_path, monkeypatch):
+    # written into the flow, so whatever the shell exports cannot turn the gripper on (or off)
+    monkeypatch.setenv("B601_GRIPPER", "0" if value == "1" else "1")
+    assert env(load(name, tmp_path)["arm"])["B601_GRIPPER"] == value
+
+
+def test_gripper_pinned_on_every_node_adapter():
+    for name, adapter in load_package(REPO).adapters.items():
+        if name != "b601_rs_sim":
+            assert "B601_GRIPPER" in adapter.pinned and "B601_GRIPPER" in adapter.env, name
 
 
 # What the trajectory executor of a real flow runs with, every variable the renderer writes, at today's values. A

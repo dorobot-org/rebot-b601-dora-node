@@ -52,8 +52,8 @@ def test_ready_is_the_start_pose_for_relative_moves():
 def test_package_manifest_loads():
     pkg = load_package(ARM.parents[1])
     assert pkg.name == "rebot-b601-rs-dora-node" and pkg.arm("b601_rs").name == "b601_rs"
-    assert pkg.requires == {"arm_description": ">=1.0,<2", "port_types": ">=2.0,<3",
-                            "arm_controller_contract": ">=1.0,<2"}
+    assert pkg.requires == {"arm_description": ">=1.0,<2", "port_types": ">=2.2,<3",
+                            "arm_controller_contract": ">=1.1,<2", "package_manifest": ">=1.2,<2"}
 
 
 @needs_vendor
