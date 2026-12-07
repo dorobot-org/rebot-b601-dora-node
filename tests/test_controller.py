@@ -1050,6 +1050,34 @@ def test_enable_holds_the_gripper_where_measured():
     assert bus.commands[-1][0] == GRIPPER and grip.mode == "hold"  # after the arm's hold
 
 
+@pytest.mark.parametrize("opening", [1.10, -0.05])
+def test_enable_holds_a_reading_outside_0_1_where_it_is(opening):
+    # the jaws read past a calibrated end (1.10: wider than open_pos; -0.05: past closed_pos): the hold from enable
+    # on is the reading itself, not the reading clipped to [0, 1], so enabling does not move motor 7
+    bus, arm, grip, clock = make_gripper(opening=opening)
+    at = bus.gripper_motor_pos()
+    arm.start(enable=True)
+    control_cycles(arm, clock, 25, START)
+    assert bus.gripper_motor_pos() == pytest.approx(at, abs=1e-12)
+    frames = gripper_frames(bus)
+    assert len(frames) == 26 and all(f[1] == pytest.approx(at, abs=1e-12) and f[3] > 0.0 for f in frames)
+    assert grip.opening == min(max(opening, 0.0), 1.0) and arm.gripper_fault is None  # reported clipped
+
+
+@pytest.mark.parametrize("opening", [1.5, -0.4])
+def test_a_hold_at_a_reading_far_outside_0_1_is_no_tracking_error(opening):
+    # further outside than max_tracking_error (0.3), jaws that cannot move (stuck): a hold at the reading clipped
+    # to [0, 1] would be tracking_error:gripper at boot; the hold is the reading itself, its tracking error 0
+    bus, arm, grip, clock = make_gripper(opening=opening)
+    bus.stuck.add(GRIPPER)
+    arm.start(enable=True)
+    for _ in range(2 * HW.tracking_breach_ticks):
+        clock.t += DT
+        assert arm.read(clock.t) is None and arm.gripper_fault is None
+        arm.drive("hold", np.array(START), clock.t)
+    assert grip.mode == "hold" and grip.cmd == pytest.approx(opening)
+
+
 def test_every_drive_sends_a_gripper_frame():
     bus, arm, grip, clock = make_gripper(opening=0.7)
     arm.start(enable=False)
@@ -1102,6 +1130,27 @@ def test_stop_while_closing_holds_through_the_exit(obj):
     assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(0.6, abs=G.max_speed * DT)
     assert bus.disable_calls == 1 and bus.frames_at_disable == len(bus.commands)  # the disable last: no frame after
     assert arm.at_rest()
+
+
+@pytest.mark.parametrize("opening, target", [(1.10, 0.0), (-0.05, 1.0)])
+def test_stop_while_moving_from_a_reading_outside_0_1_holds_there_through_the_exit(opening, target):
+    # a move from a reading past a calibrated end ramps from the reading; dora's STOP two cycles in: through the
+    # whole exit the gripper holds where it was measured then (still outside [0, 1]), not that reading clipped, so
+    # motor 7 does not move from the stop to the disable
+    bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=opening, bus_cls=DisableRecordingBus)
+    arm.start(enable=True)
+    grip.move(target)
+    control_cycles(arm, clock, 2, LIFTED)
+    stopped = bus.gripper_motor_pos()
+    step = G.max_speed * DT
+    assert G.to_opening(stopped) == pytest.approx(opening + (step if target > opening else -step))  # one step
+    assert grip.raw_opening == pytest.approx(G.to_opening(stopped))  # measured there, outside [0, 1]
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    frames = gripper_frames(bus, n)
+    assert len(frames) > 25 and all(f[1] == pytest.approx(stopped, abs=1e-12) and f[3] > 0.0 for f in frames)
+    assert bus.gripper_motor_pos() == pytest.approx(stopped, abs=1e-12)
+    assert bus.disable_calls == 1 and bus.frames_at_disable == len(bus.commands)
 
 
 def test_arm_not_at_rest_leaves_the_gripper_holding(capsys):

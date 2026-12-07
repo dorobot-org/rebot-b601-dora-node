@@ -45,7 +45,9 @@ holds where it is, it never opens. Each control cycle, after the read (spec 5.5)
    every measurement in ``idle`` and ``failed``: no stiffness against an outside push): ``idle`` at start: the
    opening measured at start; ``failed`` by anything that ends a move (a stop, an estop, an arm fault, a command
    refused while a move runs) and after the release of a gripper fault: the opening measured in the first cycle
-   that sees it (the last move frame has been carried out by then: no step back open); ``reached``: the target;
+   that sees it (the last move frame has been carried out by then: no step back open); these two are the reading
+   itself, not clipped to [0, 1] (what is reported is), so jaws read past a calibrated end are held there and
+   enabling, a stop or a release never moves the gripper; ``reached``: the target;
    ``blocked``: ``squeeze`` past the contact toward the target, never past the target, clipped to [0, 1]: a small
    holding force, not the full target's, so the stall current stays low. A command refused while the gripper is not
    moving (a malformed one, or any one during an estop: ``estop_latched``) keeps the hold it had: ``GripperCore``
@@ -134,7 +136,8 @@ class B601Adapter:
         cfg = motor.cfg
         self.gripper = GripperCore(motor.opening, reached_tol=cfg.reached_tol, stall_eps=cfg.stall_eps,
                                    stall_s=cfg.stall_s)
-        self._gripper_hold, self._gripper_key = motor.opening, _state_key(self.gripper.status())  # idle at start
+        # idle at start: held at the reading itself (unclipped), as ArmController.enable holds it
+        self._gripper_hold, self._gripper_key = motor.raw_opening, _state_key(self.gripper.status())
 
     # ------------------------------------------------------------ contract inputs
 
@@ -301,8 +304,8 @@ class B601Adapter:
                 contact = core.command()
                 gap = ee.target - contact
                 hold = min(max(contact + math.copysign(min(motor.cfg.squeeze, abs(gap)), gap), 0.0), 1.0)
-            else:  # idle, failed: where it is measured now
-                hold = motor.opening
+            else:  # idle, failed: where it is measured now (unclipped: a reading outside [0, 1] is not moved)
+                hold = motor.raw_opening
             self._gripper_hold, self._gripper_key = hold, key
         motor.hold(self._gripper_hold, core.effort)
 

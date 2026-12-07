@@ -8,11 +8,14 @@ Opening is the contract's gripper position: 1 fully open, 0 closed (``GripperCfg
   (command and measurement further apart than ``max_tracking_error`` for ``tracking_breach_ticks`` reads in a
   row, checked only while ``hold`` or ``move``), else ``None``.
 - ``hold``/``move``/``damp`` set what ``send`` sends (one MIT frame per call; mode ``"none"``: nothing).
-  ``hold`` commands the opening given. ``move`` ramps the command toward the target at ``max_speed`` per second
-  of measured time since the last ``send`` (the step clamped to ``MAX_DT_PERIODS`` periods, as the arm's
-  ``drive``), and never more than ``max_lead`` ahead of the measured opening in the direction of travel: that
-  bounds the closing force on an object (kp * lead). A ``move`` that follows anything but a ``move``, or that reverses
-  direction, starts from the measured opening, not from an earlier (squeezed or leading) command. ``damp`` is kp 0, kd ``cfg.kd``.
+  ``hold`` commands the opening given (callers holding where the gripper is pass ``raw_opening``: a reading
+  outside [0, 1], jaws past a calibrated end, is held where it is, not moved to the clipped value). ``move``
+  ramps the command toward the target at ``max_speed`` per second of measured time since the last ``send`` (the
+  step clamped to ``MAX_DT_PERIODS`` periods, as the arm's ``drive``), and never more than ``max_lead`` ahead of
+  the measured opening in the direction of travel: that bounds the closing force on an object (kp * lead). A
+  ``move`` that follows anything but a ``move``, or that reverses direction, starts from the measured opening
+  (``raw_opening``, unclipped), not from an earlier (squeezed or leading) command; its target is clipped to
+  [0, 1]. ``damp`` is kp 0, kd ``cfg.kd``.
 """
 
 from typing import Optional
@@ -32,7 +35,7 @@ class GripperMotor:
         self.tracking_breach_ticks = tracking_breach_ticks
         self.period = period
         self.opening = 0.0  # last measured opening, clipped to [0, 1] (what is reported)
-        self.raw_opening = 0.0  # unclipped (fault checks)
+        self.raw_opening = 0.0  # unclipped (fault checks, holds where measured, a move's start)
         self.temp_c = 0.0
         self.cmd: Optional[float] = None  # opening last commanded
         self.effort: Optional[float] = None  # None: cfg.default_effort
@@ -88,7 +91,7 @@ class GripperMotor:
         # (the target on the other side of the measured opening than the command, e.g. opening right after a close
         # stalled on an object, with the command max_lead past the contact): no wait for the command to come back.
         if self.mode != "move" or self.cmd is None or (target - self.opening) * (self.cmd - self.opening) < 0:
-            self.cmd = self.opening
+            self.cmd = self.raw_opening  # unclipped: from a reading outside [0, 1] too, one step, no jump
         self.mode, self._target, self.effort = "move", target, effort
 
     def damp(self) -> None:

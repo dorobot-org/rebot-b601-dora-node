@@ -31,9 +31,10 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
 - ``gripper`` (motor 7, a ``GripperMotor``; ``None``: no gripper, nothing about motor 7 is read or sent): measured
   with the joints on every read (missing at ``start`` / ``enable``: ``RuntimeError`` naming it, before any enable),
   judged apart from the arm (``read`` returns the arm's fault and sets ``gripper_fault``), held where measured from
-  ``enable`` on, and its frame (its own setting, whatever the arm's kind: it holds while the arm damps) sent after the
-  arm's by every ``drive`` that sends the arm one, so the exit carries it. ``close`` first turns a ``move`` into a
-  hold where measured (its effort kept): stopped while closing or opening, it neither goes on nor opens; a ``hold``
+  ``enable`` on (the reading itself, unclipped: jaws read past a calibrated end are not moved), and its frame (its
+  own setting, whatever the arm's kind: it holds while the arm damps) sent after the arm's by every ``drive`` that
+  sends the arm one, so the exit carries it. ``close`` first turns a ``move`` into a hold where measured
+  (unclipped; its effort kept): stopped while closing or opening, it neither goes on nor opens; a ``hold``
   (a squeeze on an object included) and a ``damp`` stay as they are through the exit. A gripper fault read during
   the exit is handled like the arm's own fault there: the lowering stops, and the gripper damps (spec 5.5 rule 2,
   fail-closed). When the exit ends interrupted or ``damp_failed`` its frame is sent once more. It is disabled with
@@ -198,7 +199,7 @@ class ArmController:
         self._mode = "hold"
         self._ff_on, self._ff_level = False, 0.0  # no feedforward until the first track (module docstring)
         if self.gripper is not None:
-            self.gripper.hold(self.gripper.opening)  # where _seed measured it: no motion at start
+            self.gripper.hold(self.gripper.raw_opening)  # where _seed measured it, unclipped: no motion at start
         self._send_hold()
         self._send_gripper(self.clock())
 
@@ -258,16 +259,16 @@ class ArmController:
         while damping leaves the motors damping and is raised again; one while not enabled closes the bus as usual
         (no MIT frame) and is raised again. The warnings cannot raise (``say``).
 
-        The gripper (if any): a ``move`` is first turned into a hold where it was last measured (its effort kept):
-        stopped while closing or opening, it neither goes on nor opens. A ``hold`` (a squeeze on an object
-        included) and a ``damp`` (its own fault) stay as they are: a held object is let go at the rest pose, not
+        The gripper (if any): a ``move`` is first turned into a hold where it was last measured (the reading itself,
+        unclipped; its effort kept): stopped while closing or opening, it neither goes on nor opens. A ``hold`` (a
+        squeeze on an object included) and a ``damp`` (its own fault) stay as they are: a held object is let go at the rest pose, not
         during the lowering. The exit's ``drive`` calls carry its frame; a gripper fault read during the exit damps
         it (``exit_lower`` stops as for the arm's fault); the interrupt and ``damp_failed`` paths send its frame
         once more after the damp frame. It is disabled only with the others, by ``bus.close()``: only with the arm
         at rest."""
         left = None  # None: disable; "damping" / "not_at_rest" / "damp_failed": leave the motors as they are
         if self.gripper is not None and self.gripper.mode == "move":
-            self.gripper.hold(self.gripper.opening, self.gripper.effort)
+            self.gripper.hold(self.gripper.raw_opening, self.gripper.effort)
         try:
             if self.enabled:
                 self.exit_error = None

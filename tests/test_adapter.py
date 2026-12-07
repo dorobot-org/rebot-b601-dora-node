@@ -850,6 +850,45 @@ def test_idle_hold_does_not_follow_a_push():
     assert ad.status(clock()).end_effector.state == "idle"
 
 
+@pytest.mark.parametrize("opening", [1.10, -0.05])
+def test_a_reading_outside_0_1_is_held_where_it_is_while_idle_and_through_the_exit(opening):
+    # the jaws read past a calibrated end at start (1.10: wider than open_pos; -0.05: past closed_pos): idle, the
+    # node holds the reading itself (not the reading clipped to [0, 1]) from enable through the exit, so motor 7
+    # never moves on its own; arm_status reports the opening clipped
+    bus, arm, ad, clock = make_gripper(opening=opening)
+    at = bus.gripper_motor_pos()
+    js, status = cycles(ad, clock, 0.5)
+    e = status.end_effector
+    assert (e.state, e.position) == ("idle", min(max(opening, 0.0), 1.0))
+    assert status.estop is None and status.fault is None
+    assert arm.close(lower=ad.exit_may_lower()) == "disabled"
+    frames = gripper_frames(bus)
+    assert len(frames) > 25 and all(f[1] == pytest.approx(at, abs=1e-12) and f[3] > 0.0 for f in frames)
+    assert bus.gripper_motor_pos() == pytest.approx(at, abs=1e-12) and bus.disable_calls == 1
+
+
+@pytest.mark.parametrize("opening", [1.10, -0.05])
+def test_release_of_a_gripper_fault_holds_a_reading_outside_0_1_where_it_is(opening):
+    # pushed past a calibrated end while damped after a gripper fault: after the release the gripper holds the
+    # reading itself (failed), not the reading clipped to [0, 1], so the release does not move it
+    bus, arm, ad, clock = make_gripper(opening=0.5)
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.temps[GRIPPER] = 71.0
+    js, status = cycles(ad, clock, 0.1)
+    assert status.estop.reason == "over_temperature:gripper" and arm.gripper.mode == "damp"
+    bus.temps[GRIPPER] = 40.0
+    bus.move_gripper_by_hand(opening)
+    at = bus.gripper_motor_pos()
+    cycles(ad, clock, 0.1)
+    ad.on_release("r1", clock())
+    js, status = cycles(ad, clock, 0.5)
+    e = status.end_effector
+    assert status.estop is None and (e.state, e.position) == ("failed", min(max(opening, 0.0), 1.0))
+    pos, _vel, kp, _kd, _tau = bus.last_gripper_frame()
+    assert arm.gripper.mode == "hold" and kp > 0.0 and pos == pytest.approx(at, abs=1e-12)
+    assert bus.gripper_motor_pos() == pytest.approx(at, abs=1e-12) and arm.gripper_fault is None
+
+
 def test_estop_while_closing_holds():
     bus, arm, ad, clock, status = closing_then("estop")
     e = status.end_effector

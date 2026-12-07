@@ -172,3 +172,15 @@ def test_move_reversal_restarts_from_the_measured_opening():
     cycle(bus, grip, t)
     assert grip.cmd >= grip.opening - 1e-9
     assert grip.cmd == pytest.approx(0.6 + G.max_speed * PERIOD)
+
+
+@pytest.mark.parametrize("start, target", [(1.10, 0.0), (-0.05, 1.0)])
+def test_a_move_from_a_reading_outside_0_1_ramps_from_the_reading(start, target):
+    # the jaws read past a calibrated end (1.10: wider than open_pos; -0.05: past closed_pos): the first frame is
+    # one ramp step from the reading, not a jump from the reading clipped to [0, 1]
+    bus, grip = make(start=start)
+    assert grip.opening == min(max(start, 0.0), 1.0)  # reported clipped
+    grip.move(target)
+    grip.send(0.0)
+    step = G.max_speed * PERIOD
+    assert grip.cmd == pytest.approx(start + (step if target > start else -step))

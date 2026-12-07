@@ -280,7 +280,9 @@ What it does:
 - **Read only unless told.** The motors are powered only with `B601_ENABLE=1`. Without it the node reads and
   reports (`enabled: false`) and sends nothing to the motors.
 - **Starts where the arm is.** It reads every joint before enabling (any joint missing: it does not enable), then
-  holds that position. It never zeroes, homes or moves the arm on its own; it moves only toward setpoints.
+  holds that position. It never zeroes, homes or moves the arm on its own; it moves only toward setpoints. With
+  the gripper, motor 7 too: it is held at its reading, even one outside 0..1 (jaws past a calibrated end), and
+  moves only toward gripper commands.
 - **Follows setpoints within the description.** Each cycle the command moves toward the latest setpoint no faster
   than the description's joint velocity (1.0 rad/s joints 1-3, 1.5 rad/s joints 4-6) and with at most its
   acceleration (none in the description: full speed in 0.5 s), over the measured time since the last cycle. A
