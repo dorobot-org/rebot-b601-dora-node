@@ -607,7 +607,7 @@ def test_end_effector_ignored_without_a_gripper(monkeypatch, tmp_path, capsys):
 
 
 def test_silent_gripper_at_start_enables_no_motor(monkeypatch):
-    # Review Focus: B601_GRIPPER=1 with motor 7 silent at start: no motor is enabled, the error names the gripper
+    # B601_GRIPPER=1 with motor 7 silent at start: no motor is enabled, the error names the gripper
     import b601_rs_node.node as node_mod
     from b601_rs_node.bus import GRIPPER
 
@@ -619,7 +619,7 @@ def test_silent_gripper_at_start_enables_no_motor(monkeypatch):
     assert built[0].bus.enable_calls == 0 and built[0].bus.enabled is False
 
 
-# ---------------------------------------------------------------- the node's fault line (ruling T6-a)
+# ---------------------------------------------------------------- the node's fault line: whose fault it is
 
 def ticks(n):
     return [tick() for _ in range(n)]

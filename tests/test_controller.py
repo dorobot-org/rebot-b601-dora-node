@@ -386,7 +386,7 @@ def test_exit_damps_until_still_then_disables():
 
 
 def test_exit_leaves_damping_if_never_still_after_8_s(capsys):
-    # controller ruling: disabling a still-sinking arm would drop it (RobStride MIT keeps the last frame, so the
+    # disabling a still-sinking arm would drop it (RobStride MIT keeps the last frame, so the
     # damp frame keeps braking): after 8 s the motors are left damping, not disabled, and the operator is told
     bus, arm, clock = make_sinking(until=1e9)
     n = len(bus.commands)
@@ -1026,7 +1026,7 @@ def close_gripper_to(arm, grip, clock, cycles, joints=LIFTED):
 
 
 def test_gripper_silent_at_start_enables_nothing():
-    # Review Focus: B601_GRIPPER=1 with motor 7 silent at start: no motor is enabled, the error names the gripper
+    # B601_GRIPPER=1 with motor 7 silent at start: no motor is enabled, the error names the gripper
     bus, arm, grip, clock = make_gripper(silent=(GRIPPER,))
     with pytest.raises(RuntimeError, match="no feedback from gripper"):
         arm.start(enable=True)
@@ -1127,7 +1127,7 @@ class DisableRecordingBus(FakeBus):
 
 @pytest.mark.parametrize("obj", [None, 0.6], ids=["free", "on_an_object"])
 def test_stop_while_closing_holds_through_the_exit(obj):
-    # Review Focus: dora's STOP while the gripper is closing (free, or pressing on an object with its command
+    # dora's STOP while the gripper is closing (free, or pressing on an object with its command
     # max_lead ahead): through the whole exit (lowering, then damping) it holds where it was measured, it does not
     # keep closing, it does not open; it is disabled with the other motors, only once the arm is at rest (rule 4)
     bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0, obj=obj, bus_cls=DisableRecordingBus)
@@ -1319,8 +1319,9 @@ def lower_until_a_fault(motor, how, after=10):
 
 @pytest.mark.parametrize("how", ["hot", "silent"])
 def test_a_gripper_fault_while_lowering_stops_it_as_an_arm_fault_and_damps_the_gripper(how, capsys):
-    # spec 5.5 rule 2, fail-closed: the lowering stops at the same read as for a fault of joint 3, and the gripper
-    # damps (kp 0) from the next frame on; the arm, still lifted, is left damping, nothing is disabled
+    # a gripper fault damps the arm and the gripper (rule 2 of the README's "The gripper"), fail-closed: the lowering
+    # stops at the same read as for a fault of joint 3, and the gripper damps (kp 0) from the next frame on; the
+    # arm, still lifted, is left damping, nothing is disabled
     _, _, _, arm_ref = lower_until_a_fault("joint3", how)
     capsys.readouterr()
     bus, grip, outcome, frames = lower_until_a_fault(GRIPPER, how)

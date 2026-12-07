@@ -31,7 +31,8 @@ The gripper (``start_gripper()`` after ``arm.start``; without a gripper nothing 
 ``end_effector``). ``on_end_effector`` gives the command to ``GripperCore`` (it refuses what is malformed, out of
 range or sent while the estop is latched: ``end_effector_refused:<reason>``); ``on_stop`` / ``on_estop`` and a lost
 upstream that is a stop for the arm end a ``moving`` command (``failed``: ``stopped`` / ``estop``) and the gripper
-holds where it is, it never opens. Each control cycle, after the read (spec 5.5):
+holds where it is, it never opens. Each control cycle, after the read (the fault and exit rules of the README's
+"The gripper"):
 
 1. a fault of joints 1-6 latches and damps the arm as above; the gripper's command ends as on an estop and the
    gripper keeps holding (kp > 0, it does not open);

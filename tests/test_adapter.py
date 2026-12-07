@@ -696,7 +696,8 @@ def test_close_reaches():
 
 
 def test_close_on_object_ends_blocked_and_squeezes():
-    # spec 5.5 rule 3: after blocked the gripper holds a small squeeze past the contact (not the full target)
+    # after blocked the gripper holds a small squeeze past the contact, not the full target (rule 3 of
+    # the README's "The gripper": the stall current stays low)
     bus, arm, ad, clock = make_gripper(opening=1.0, obj=0.4)
     cycles(ad, clock, 0.1)
     ad.on_end_effector(ee(0.0), clock())
@@ -727,8 +728,8 @@ def test_squeeze_never_passes_the_target():
 
 
 def test_open_after_blocked_lets_go():
-    # Review Focus 1: an open right after a close ended blocked leaves the squeeze; the ramp starts from the
-    # measured opening (the contact), not from the squeezed command
+    # letting go of an object: an open right after a close ended blocked leaves the squeeze; the ramp starts from
+    # the measured opening (the contact), not from the squeezed command
     bus, arm, ad, clock = make_gripper(opening=1.0, obj=0.4)
     cycles(ad, clock, 0.1)
     ad.on_end_effector(ee(0.0), clock())
@@ -969,8 +970,8 @@ def test_estop_while_blocked_then_a_refused_command_keeps_the_squeeze():
 
 
 def test_arm_fault_while_blocked_keeps_the_squeeze():
-    # spec 5.5 rule 1 with an object held: the arm damps, the gripper keeps squeezing, and a command sent during the
-    # fault (refused: estop_latched) does not let go either
+    # a fault of joints 1-6 with an object held (rule 1 of the README's "The gripper"): the arm damps, the gripper
+    # keeps squeezing, and a command sent during the fault (refused: estop_latched) does not let go either
     bus, arm, ad, clock = blocked_on_object(stuck=("joint3",))
     away = [0.0, 0.2, 1.3, 0.0, 0.0, 0.0]
     status = None
@@ -1032,7 +1033,7 @@ def test_command_while_latched_is_refused():
 
 
 def test_arm_fault_while_closing_keeps_the_gripper_holding():
-    # Review Focus 3 / spec 5.5 rule 1: a fault of joints 1-6 damps the arm; the gripper's command ends failed
+    # rule 1 of the README's "The gripper": a fault of joints 1-6 damps the arm; the gripper's command ends failed
     # (estop) and the gripper holds where it is (kp > 0), it does not open
     bus, arm, ad, clock = make_gripper(opening=1.0, stuck=("joint3",))
     cycles(ad, clock, 0.1, setpoint=START)
@@ -1059,7 +1060,8 @@ def test_arm_fault_while_closing_keeps_the_gripper_holding():
 
 
 def test_gripper_fault_latches_the_arm_and_damps_both():
-    # spec 5.5 rule 2: the whole arm latches an estop with the gripper's reason and damps; the gripper damps too
+    # rule 2 of the README's "The gripper", a fault of the gripper itself: the whole arm latches an estop with the
+    # gripper's reason and damps; the gripper damps too
     bus, arm, ad, clock = make_gripper(opening=1.0)
     cycles(ad, clock, 0.1, setpoint=START)
     ad.on_end_effector(ee(0.0), clock())
@@ -1081,8 +1083,8 @@ def test_gripper_fault_latches_the_arm_and_damps_both():
 
 
 def test_release_with_the_gripper_fault_present_latches_again():
-    # Review Focus 5: a release while the gripper fault is still read latches again at once (inside on_release,
-    # as for an arm fault); the gripper keeps damping. Once the fault is gone a release releases, and the gripper
+    # a release while the gripper fault is still read latches again at once (inside on_release, as for an arm
+    # fault); the gripper keeps damping. Once the fault is gone a release releases, and the gripper
     # holds where it is measured then.
     bus, arm, ad, clock = make_gripper(opening=0.5)
     cycles(ad, clock, 0.1, setpoint=START)

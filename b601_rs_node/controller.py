@@ -36,10 +36,11 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   sends the arm one, so the exit carries it. ``close`` first turns a ``move`` into a hold where measured
   (unclipped; its effort kept): stopped while closing or opening, it neither goes on nor opens; a ``hold``
   (a squeeze on an object included) and a ``damp`` stay as they are through the exit. A gripper fault read during
-  the exit is handled like the arm's own fault there: the lowering stops, and the gripper damps (spec 5.5 rule 2,
-  fail-closed). When the exit ends interrupted or ``damp_failed`` its frame is sent once more. It is disabled with
-  the arm, only by ``bus.close()``, i.e. only with the arm at rest (spec 5.5 rule 4), so a held object is let go at
-  the rest pose; otherwise it is left holding (or damping), and the exit lines say which (``exit_line``).
+  the exit is handled like the arm's own fault there: the lowering stops, and the gripper damps (fail-closed;
+  rule 2 of the README's "The gripper": a gripper fault damps the whole arm and the gripper). When the exit ends
+  interrupted or ``damp_failed`` its frame is sent once more. It is disabled with the arm, only by
+  ``bus.close()``, i.e. only with the arm at rest (rule 4 there), so a held object is let go at the rest pose;
+  otherwise it is left holding (or damping), and the exit lines say which (``exit_line``).
 """
 
 import time
@@ -263,11 +264,11 @@ class ArmController:
 
         The gripper (if any): a ``move`` is first turned into a hold where it was last measured (the reading itself,
         unclipped; its effort kept): stopped while closing or opening, it neither goes on nor opens. A ``hold`` (a
-        squeeze on an object included) and a ``damp`` (its own fault) stay as they are: a held object is let go at the rest pose, not
-        during the lowering. The exit's ``drive`` calls carry its frame; a gripper fault read during the exit damps
-        it (``exit_lower`` stops as for the arm's fault); the interrupt and ``damp_failed`` paths send its frame
-        once more after the damp frame. It is disabled only with the others, by ``bus.close()``: only with the arm
-        at rest."""
+        squeeze on an object included) and a ``damp`` (its own fault) stay as they are: a held object is let go at
+        the rest pose, not during the lowering. The exit's ``drive`` calls carry its frame; a gripper fault read
+        during the exit damps it (``exit_lower`` stops as for the arm's fault); the interrupt and ``damp_failed``
+        paths send its frame once more after the damp frame. It is disabled only with the others, by
+        ``bus.close()``: only with the arm at rest."""
         left = None  # None: disable; "damping" / "not_at_rest" / "damp_failed": leave the motors as they are
         if self.gripper is not None and self.gripper.mode == "move":
             self.gripper.hold(self.gripper.raw_opening, self.gripper.effort)
@@ -338,8 +339,9 @@ class ArmController:
         return f"joints left damping (kp 0), gripper {'damping' if self.gripper.mode == 'damp' else 'holding'}"
 
     def _damp_gripper_on_fault(self) -> None:
-        """On exit: a gripper fault from the last ``read`` (``gripper_fault``) damps the gripper (spec 5.5 rule 2,
-        fail-closed; reported once)."""
+        """On exit: a gripper fault from the last ``read`` (``gripper_fault``) damps the gripper, fail-closed, as a
+        gripper fault does at any time (rule 2 of the README's "The gripper": the whole arm and the gripper damp);
+        reported once."""
         if self.gripper_fault is not None and self.gripper.mode != "damp":
             self.gripper.damp()
             say(f"[b601_rs] WARNING: gripper fault on exit: {self.gripper_fault} ({self.gripper.fault_detail}); "
@@ -455,7 +457,7 @@ class ArmController:
             fault = None
             try:
                 fault = self.read(now)  # other faults do not matter here: damping is all that is left to do
-                self._damp_gripper_on_fault()  # but a faulty gripper damps too (spec 5.5 rule 2)
+                self._damp_gripper_on_fault()  # but a faulty gripper damps too (rule 2 of the README's "The gripper")
             except Exception as e:  # noqa: BLE001 - a bus error: as a missed reading
                 ok = self._exit_failed(e)
             if not ok or fault == "link_lost":
