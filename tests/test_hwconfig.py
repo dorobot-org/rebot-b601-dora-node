@@ -46,3 +46,16 @@ def test_bad_gripper_sections_are_refused(tmp_path, change, match):
     path = _write(tmp_path, lambda d: d["gripper"].update(change))
     with pytest.raises(ValueError, match=match):
         load_hw_config(path)
+
+
+GRIPPER_FLOATS = ("open_pos", "closed_pos", "kp_min", "kp_max", "kd", "default_effort", "max_speed", "max_lead",
+                  "squeeze", "reached_tol", "stall_eps", "stall_s", "max_tracking_error")
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize("key", GRIPPER_FLOATS)
+def test_non_finite_gripper_numbers_are_refused(tmp_path, key, value):
+    # YAML .nan / .inf / -.inf: refused, the error names the key
+    path = _write(tmp_path, lambda d: d["gripper"].update({key: value}))
+    with pytest.raises(ValueError, match=rf"gripper\.{key} \S+ must be a finite number"):
+        load_hw_config(path)

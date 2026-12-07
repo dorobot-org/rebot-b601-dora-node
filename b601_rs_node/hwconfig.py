@@ -1,5 +1,6 @@
 """config/b601_rs.hw.yaml: the CAN bus, the motors and the motor -> joint mapping."""
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
@@ -128,6 +129,10 @@ def _load_gripper(path, g, motors) -> GripperCfg:
                      float(g["kd"]), float(g["default_effort"]), float(g["max_speed"]), float(g["max_lead"]),
                      float(g["squeeze"]), float(g["reached_tol"]), float(g["stall_eps"]), float(g["stall_s"]),
                      float(g["max_tracking_error"]))
+    for key in _GRIPPER:  # every number of the section: NaN or infinity (YAML .nan, .inf) slips past checks below
+        value = getattr(cfg, key)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{path}: gripper.{key} {value} must be a finite number")
     if cfg.can_id in {m.can_id for m in motors}:
         raise ValueError(f"{path}: gripper.can_id {cfg.can_id} is a joint's motor id")
     if {cfg.feedback_id} != {m.feedback_id for m in motors}:
