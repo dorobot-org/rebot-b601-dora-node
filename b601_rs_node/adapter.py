@@ -40,10 +40,14 @@ holds where it is, it never opens. Each control cycle, after the read (spec 5.5)
    gripper damps (kp 0: what it holds can fall) until a release. A release while the gripper's fault is still read
    latches again at once, as for the arm's; after the release the gripper holds where it is measured then;
 3. otherwise ``GripperCore`` is given the measured opening and the gripper is set from its state: ``moving``: a move
-   to the target (``GripperMotor.move``: ramped, its lead bounded); ``blocked``: a hold ``squeeze`` past the contact
-   toward the target (clipped to [0, 1]): a small holding force, not the full target's, so the stall current stays
-   low; else a hold at ``GripperCore.command()`` (where it is). The effort is the command's (``None``: the
-   configured default).
+   to the target (``GripperMotor.move``: ramped, its lead bounded); any other state: a fixed hold, chosen when the
+   gripper enters that state and kept until a new command or a change of state (``GripperCore``'s own hold follows
+   every measurement in ``idle`` and ``failed``: no stiffness against an outside push): ``idle`` at start: the
+   opening measured at start; ``failed`` (a stop, an estop, a refusal, a fault: anything that ends a move) and
+   after the release of a gripper fault: the opening measured in the first cycle that sees it (the last move frame
+   has been carried out by then: no step back open); ``reached``: the target; ``blocked``: ``squeeze`` past the
+   contact toward the target, never past the target, clipped to [0, 1]: a small holding force, not the full
+   target's, so the stall current stays low. The effort is the command's (``None``: the configured default).
 
 Rule 4 (at exit the gripper is disabled only with the arm at rest) is ``ArmController.close``'s. ``exit_may_lower``
 is False while a gripper fault is latched or read.
@@ -79,6 +83,11 @@ def make_core(desc, defaults: ContractDefaults = DEFAULTS) -> SetpointAdapterCor
     return SetpointAdapterCore(chain_spec(desc), lower, upper, defaults)
 
 
+def _state_key(ee) -> tuple:
+    """A gripper's ``EndEffectorState`` without its measured position: what a fixed hold is kept for."""
+    return ee.state, ee.target, ee.id, ee.fault
+
+
 class B601Adapter:
     def __init__(self, arm, core: SetpointAdapterCore, chain: str, enabled: bool,
                  wall: Callable[[], float] = time.time):
@@ -101,6 +110,10 @@ class B601Adapter:
         self.gripper: Optional[GripperCore] = None  # the end effector's contract logic (start_gripper)
         self._gripper_read_fault: Optional[str] = None  # the gripper's fault the last read reported (None: none)
         self._gripper_damped = False  # a gripper fault latched the arm: the gripper damps until a release
+        # the fixed hold of a non-moving gripper (module docstring, rule 3) and the GripperCore state it was fixed
+        # for; None: fix a new one in the next cycle
+        self._gripper_hold: Optional[float] = None
+        self._gripper_key: Optional[tuple] = None
 
     def start_gripper(self) -> None:
         """The end effector, after ``arm.start``: ``GripperCore`` at the opening measured then, with the configured
@@ -111,6 +124,7 @@ class B601Adapter:
         cfg = motor.cfg
         self.gripper = GripperCore(motor.opening, reached_tol=cfg.reached_tol, stall_eps=cfg.stall_eps,
                                    stall_s=cfg.stall_s)
+        self._gripper_hold, self._gripper_key = motor.opening, _state_key(self.gripper.status())  # idle at start
 
     # ------------------------------------------------------------ contract inputs
 
@@ -125,6 +139,7 @@ class B601Adapter:
         """A gripper command as it arrived (``GripperCore`` decodes it, or refuses it); without a gripper nothing."""
         if self.gripper is not None:
             self.gripper.on_command(value, now, latched=self.core.latched)
+            self._gripper_hold = None  # a new command (refused ones too): the hold is chosen anew
 
     def on_stop(self, id: str, now: float) -> None:
         self._keep = None  # a stop holds where the arm is
@@ -152,7 +167,8 @@ class B601Adapter:
         if not self._hw_fault and self.arm.mode in ("hold", "estop") and self.arm.cmd is not None:
             self._keep = [None, self.arm.cmd.copy()]
         self._hw_fault = False
-        self._gripper_damped = False  # from the next cycle the gripper holds where it is measured
+        if self._gripper_damped:  # the next cycle holds the gripper where it is measured then
+            self._gripper_damped, self._gripper_hold = False, None
 
     def exit_may_lower(self) -> bool:
         """On exit, may the arm be lowered under power (``ArmController.close(lower=True)``)? Only with nothing
@@ -222,8 +238,9 @@ class B601Adapter:
         return cmd.kind, target
 
     def _set_gripper(self, now: float) -> None:
-        """Give ``GripperCore`` the measured opening, then set the gripper motor from its state (module docstring);
-        ``arm.drive`` sends its frame. Read only: the motor is left unset (nothing is sent)."""
+        """Give ``GripperCore`` the measured opening, then set the gripper motor from its state (module docstring,
+        rules 2 and 3: damp, move, or the fixed hold); ``arm.drive`` sends its frame. Read only: the motor is left
+        unset (nothing is sent)."""
         core, motor = self.gripper, self.arm.gripper
         if core is None:
             return
@@ -235,13 +252,21 @@ class B601Adapter:
             return
         ee = core.status()
         if ee.state == "moving":
-            motor.move(core.command(), core.effort)
-        elif ee.state == "blocked":  # rule 3: a squeeze past the contact (the hold), toward the target
-            contact = core.command()
-            squeezed = contact + math.copysign(motor.cfg.squeeze, ee.target - contact)
-            motor.hold(min(max(squeezed, 0.0), 1.0), core.effort)
-        else:
-            motor.hold(core.command(), core.effort)
+            self._gripper_hold = None  # whatever ends the move fixes a new hold
+            motor.move(ee.target, core.effort)
+            return
+        key = _state_key(ee)
+        if self._gripper_hold is None or key != self._gripper_key:
+            if ee.state == "reached":
+                hold = ee.target
+            elif ee.state == "blocked":  # rule 3: a squeeze past the contact toward the target, never past it
+                contact = core.command()
+                gap = ee.target - contact
+                hold = min(max(contact + math.copysign(min(motor.cfg.squeeze, abs(gap)), gap), 0.0), 1.0)
+            else:  # idle, failed: where it is measured now
+                hold = motor.opening
+            self._gripper_hold, self._gripper_key = hold, key
+        motor.hold(self._gripper_hold, core.effort)
 
     def status(self, now: float) -> ArmStatus:
         """The ``arm_status`` now, stamped with the wall clock; with a gripper it carries ``end_effector``."""

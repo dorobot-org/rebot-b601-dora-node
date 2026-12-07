@@ -691,6 +691,8 @@ def test_close_reaches():
     assert took < DEFAULTS.ee_timeout_s
     assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(0.0, abs=0.03)  # the L1 truth bound at reached
     assert status.estop is None and status.fault is None
+    cycles(ad, clock, 0.2)
+    assert arm.gripper.mode == "hold" and arm.gripper.cmd == 0.0  # reached: held at the target
 
 
 def test_close_on_object_ends_blocked_and_squeezes():
@@ -710,6 +712,18 @@ def test_close_on_object_ends_blocked_and_squeezes():
     frames = gripper_frames(bus, n)
     assert len(frames) == 50 and all(opening_of(f) == pytest.approx(0.35, abs=1e-6) for f in frames)
     assert all(f[3] == pytest.approx(KP_DEFAULT) for f in frames) and KP_DEFAULT == pytest.approx(7.5)
+
+
+def test_squeeze_never_passes_the_target():
+    # a close to 0.3 blocked at 0.33: the squeeze (0.05) would hold 0.28; it stops at the command's target
+    bus, arm, ad, clock = make_gripper(opening=1.0, obj=0.33)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.3), clock())
+    status, _ = until_done(ad, clock)
+    assert (status.end_effector.state, status.end_effector.target) == ("blocked", 0.3)
+    cycles(ad, clock, 0.2)
+    assert arm.gripper.cmd == pytest.approx(0.30, abs=1e-9)
+    assert opening_of(gripper_frames(bus)[-1]) == pytest.approx(0.30, abs=1e-9)
 
 
 def test_open_after_blocked_lets_go():
@@ -789,6 +803,49 @@ def assert_holds_where_measured(bus, arm, ad, clock, seconds=0.6):
         assert frame[2] > 0.0
         assert measured == pytest.approx(held, abs=1e-9)
     return held
+
+
+def test_stop_while_closing_hold_does_not_follow_a_push():
+    # the hold after a stop is fixed where the gripper was measured then: pushed wider from outside (a hand the
+    # fake motor cannot overcome), the command stays, it never opens toward the push
+    bus, arm, ad, clock, status = closing_then("stop")
+    held = assert_holds_where_measured(bus, arm, ad, clock, seconds=0.1)
+    bus.stuck.add(GRIPPER)
+    bus.move_gripper_by_hand(held + 0.15)
+    for _ in range(25):
+        ad.tick(clock())
+        clock.sleep(PERIOD)
+        assert arm.gripper.opening == pytest.approx(held + 0.15)  # measured where pushed
+        assert arm.gripper.mode == "hold" and arm.gripper.cmd == held
+        assert opening_of(gripper_frames(bus)[-1]) == pytest.approx(held, abs=1e-9)
+    assert ad.status(clock()).estop is None  # within max_tracking_error: no fault
+
+
+def test_a_second_stop_fixes_a_new_hold():
+    # the same command id stopped twice: the second stop holds where the gripper is then, not the first stop's hold
+    # (that would open it back)
+    bus, arm, ad, clock, status = closing_then("stop")
+    first = assert_holds_where_measured(bus, arm, ad, clock, seconds=0.1)
+    ad.on_end_effector(ee(0.0), clock())  # "c1" again
+    cycles(ad, clock, 0.2)
+    ad.on_stop("s2", clock())
+    second = assert_holds_where_measured(bus, arm, ad, clock, seconds=0.2)
+    assert second < first - 0.1
+
+
+def test_idle_hold_does_not_follow_a_push():
+    # idle from start: held at the opening measured at start, whatever the gripper is pushed to
+    bus, arm, ad, clock = make_gripper(opening=0.6)
+    cycles(ad, clock, 0.1)
+    bus.stuck.add(GRIPPER)
+    bus.move_gripper_by_hand(0.75)
+    for _ in range(25):
+        ad.tick(clock())
+        clock.sleep(PERIOD)
+        assert arm.gripper.opening == pytest.approx(0.75)
+        assert arm.gripper.mode == "hold" and arm.gripper.cmd == pytest.approx(0.6, abs=1e-12)
+        assert opening_of(gripper_frames(bus)[-1]) == pytest.approx(0.6, abs=1e-9)
+    assert ad.status(clock()).end_effector.state == "idle"
 
 
 def test_estop_while_closing_holds():
@@ -913,6 +970,17 @@ def test_release_with_the_gripper_fault_present_latches_again():
     assert arm.gripper.mode == "hold" and bus.last_gripper_frame()[2] > 0.0
     assert G.to_opening(bus.last_gripper_frame()[0]) == pytest.approx(0.3)
     assert ad.exit_may_lower()
+    # the same fault again, the gripper moved while damped: the release holds it where it is then, not at 0.3
+    clock.sleep(PERIOD)
+    bus.temps[GRIPPER] = 71.0
+    cycles(ad, clock, 0.1)
+    assert arm.gripper.mode == "damp"
+    bus.temps[GRIPPER] = 40.0
+    bus.move_gripper_by_hand(0.2)
+    cycles(ad, clock, 0.1)
+    ad.on_release("r3", clock())
+    ad.tick(clock())
+    assert arm.gripper.mode == "hold" and arm.gripper.cmd == pytest.approx(0.2)
 
 
 def test_exit_may_not_lower_with_a_gripper_fault_read_not_yet_latched(monkeypatch):
