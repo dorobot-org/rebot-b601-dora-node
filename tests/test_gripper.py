@@ -184,3 +184,41 @@ def test_a_move_from_a_reading_outside_0_1_ramps_from_the_reading(start, target)
     grip.send(0.0)
     step = G.max_speed * PERIOD
     assert grip.cmd == pytest.approx(start + (step if target > start else -step))
+
+
+def test_a_move_from_past_open_toward_1_is_one_step_closing():
+    # reading 1.3 (past the open end), target 1.0: that is closing; the lead bound comes from the reading, so the
+    # first frame is one ramp step down, not pulled to clipped 1.0 + max_lead in one frame
+    bus, grip = make(start=1.3)
+    grip.move(1.0)
+    grip.send(0.0)
+    assert grip.cmd == pytest.approx(1.3 - G.max_speed * PERIOD)
+
+
+@pytest.mark.parametrize("start, target", [(-0.3, 1.0), (1.3, 0.0)])
+def test_the_lead_bound_is_from_the_unclipped_reading(start, target):
+    # jaws that do not move, read past a calibrated end: the command never leads that reading by more than
+    # max_lead (the clipped reading would let it lead by max_lead plus the distance past the end)
+    bus, grip = make(start=start)
+    bus.stuck.add(GRIPPER)
+    grip.move(target)
+    t = 0.0
+    for _ in range(100):
+        t += PERIOD
+        cycle(bus, grip, t)
+        assert abs(grip.cmd - start) <= G.max_lead + 1e-9
+    assert grip.cmd == pytest.approx(start + (G.max_lead if target > start else -G.max_lead))
+
+
+def test_a_new_target_on_the_same_side_of_the_reading_past_open_is_no_reversal():
+    # reading 1.2 (past open), closing toward 0, then toward 0.8: both below the reading, so the ramp goes on from
+    # its command; it does not restart from the reading (a step back up against the direction of travel)
+    bus, grip = make(start=1.2)
+    bus.stuck.add(GRIPPER)
+    step = G.max_speed * PERIOD
+    grip.move(0.0)
+    cycle(bus, grip, PERIOD)
+    assert grip.cmd == pytest.approx(1.2 - step)
+    grip.move(0.8)
+    cycle(bus, grip, 2 * PERIOD)
+    assert grip.cmd == pytest.approx(1.2 - 2 * step)

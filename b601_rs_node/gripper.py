@@ -13,9 +13,11 @@ Opening is the contract's gripper position: 1 fully open, 0 closed (``GripperCfg
   ramps the command toward the target at ``max_speed`` per second of measured time since the last ``send`` (the
   step clamped to ``MAX_DT_PERIODS`` periods, as the arm's ``drive``), and never more than ``max_lead`` ahead of
   the measured opening in the direction of travel: that bounds the closing force on an object (kp * lead). A
-  ``move`` that follows anything but a ``move``, or that reverses direction, starts from the measured opening
-  (``raw_opening``, unclipped), not from an earlier (squeezed or leading) command; its target is clipped to
-  [0, 1]. ``damp`` is kp 0, kd ``cfg.kd``.
+  ``move`` that follows anything but a ``move``, or that reverses direction, starts from the measured opening,
+  not from an earlier (squeezed or leading) command; its target is clipped to [0, 1]. The direction, the reversal
+  test and the lead bound all use ``raw_opening`` (unclipped): from a reading past a calibrated end the command
+  ramps one step at a time and never leads that reading by more than ``max_lead``. ``damp`` is kp 0, kd
+  ``cfg.kd``.
 """
 
 from typing import Optional
@@ -94,7 +96,8 @@ class GripperMotor:
         # The ramp starts from where the gripper is: when the previous setting was not a move, and on a reversal
         # (the target on the other side of the measured opening than the command, e.g. opening right after a close
         # stalled on an object, with the command max_lead past the contact): no wait for the command to come back.
-        if self.mode != "move" or self.cmd is None or (target - self.opening) * (self.cmd - self.opening) < 0:
+        raw = self.raw_opening
+        if self.mode != "move" or self.cmd is None or (target - raw) * (self.cmd - raw) < 0:
             self.cmd = self.raw_opening  # unclipped: from a reading outside [0, 1] too, one step, no jump
         self.mode, self._target, self.effort = "move", target, effort
 
@@ -117,8 +120,9 @@ class GripperMotor:
             step = cfg.max_speed * dt
             cmd = self._target if self.cmd is None else self.cmd
             cmd += min(max(self._target - cmd, -step), step)
-            lo, hi = self.opening - cfg.max_lead, self.opening + cfg.max_lead
-            if self._target >= self.opening:  # opening: the command leads upward
+            raw = self.raw_opening  # unclipped: past a calibrated end the bound and the direction are the reading's
+            lo, hi = raw - cfg.max_lead, raw + cfg.max_lead
+            if self._target >= raw:  # opening: the command leads upward
                 cmd = min(cmd, hi)
             else:
                 cmd = max(cmd, lo)
