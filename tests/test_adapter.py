@@ -772,8 +772,8 @@ def test_refused_commands(value, reason):
 
 
 def closing_then(event):
-    """Close from fully open; after 0.3 s (still moving) send ``event`` (``"estop"`` or ``"stop"``); returns the
-    fixture and the status right after the event."""
+    """Close from fully open; after 0.3 s (still moving) send ``event`` (``"estop"``, ``"stop"`` or ``"refusal"``: a
+    malformed command); returns the fixture and the status right after the event."""
     bus, arm, ad, clock = make_gripper(opening=1.0)
     cycles(ad, clock, 0.1)
     ad.on_end_effector(ee(0.0), clock())
@@ -782,8 +782,10 @@ def closing_then(event):
     assert 0.6 < arm.gripper.opening < 0.8
     if event == "estop":
         ad.on_estop("op", clock())
-    else:
+    elif event == "stop":
         ad.on_stop("s1", clock())
+    else:
+        ad.on_end_effector(b"not json", clock())
     return bus, arm, ad, clock, ad.status(clock())
 
 
@@ -872,6 +874,107 @@ def test_upstream_lost_while_closing_holds():
     e = ad.status(clock()).end_effector
     assert (e.state, e.fault) == ("failed", "stopped")
     assert_holds_where_measured(bus, arm, ad, clock)
+
+
+def test_refusal_while_closing_holds_where_measured():
+    # a refused command ends a running move (GripperCore): like a stop, the gripper holds where it is measured then
+    bus, arm, ad, clock, status = closing_then("refusal")
+    e = status.end_effector
+    assert (e.state, e.fault, e.target) == ("failed", "end_effector_refused:format", None)
+    assert_holds_where_measured(bus, arm, ad, clock)
+
+
+# a refusal while the gripper is not moving keeps the hold it had (the squeeze, the target, the earlier fixed hold):
+# GripperCore reports it failed, the motor does not let go of what it holds
+
+def blocked_on_object(**bus_kw):
+    """Closed (effort null) on an object at 0.4: blocked, squeezing at 0.35."""
+    bus, arm, ad, clock = make_gripper(opening=1.0, obj=0.4, **bus_kw)
+    cycles(ad, clock, 0.1, setpoint=START)
+    ad.on_end_effector(ee(0.0), clock())
+    status, _ = until_done(ad, clock)
+    assert status.end_effector.state == "blocked"
+    cycles(ad, clock, 0.1)
+    assert arm.gripper.cmd == pytest.approx(0.35, abs=1e-6)
+    return bus, arm, ad, clock
+
+
+def assert_hold_kept(bus, arm, ad, clock, opening, kp=KP_DEFAULT, seconds=0.5):
+    """For ``seconds`` of cycles the gripper holds ``opening`` with ``kp``."""
+    for _ in range(int(round(seconds / PERIOD))):
+        ad.tick(clock())
+        clock.sleep(PERIOD)
+        frame = bus.last_gripper_frame()  # (pos, vel, kp, kd, tau)
+        assert arm.gripper.mode == "hold" and arm.gripper.cmd == pytest.approx(opening, abs=1e-6)
+        assert G.to_opening(frame[0]) == pytest.approx(opening, abs=1e-6) and frame[2] == pytest.approx(kp)
+
+
+def test_refusal_while_blocked_keeps_the_squeeze():
+    bus, arm, ad, clock = blocked_on_object()
+    ad.on_end_effector(b"not json", clock())
+    e = ad.status(clock()).end_effector
+    assert (e.state, e.fault) == ("failed", "end_effector_refused:format")  # GripperCore's status, as it is
+    assert_hold_kept(bus, arm, ad, clock, 0.35)
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(0.4)
+
+
+def test_estop_while_blocked_then_a_refused_command_keeps_the_squeeze():
+    bus, arm, ad, clock = blocked_on_object()
+    ad.on_estop("op", clock())
+    assert ad.status(clock()).end_effector.state == "blocked"  # an estop ends only a moving command
+    assert_hold_kept(bus, arm, ad, clock, 0.35, seconds=0.1)
+    ad.on_end_effector(ee(0.0, id="c2"), clock())
+    e = ad.status(clock()).end_effector
+    assert (e.state, e.id, e.fault) == ("failed", "c2", "end_effector_refused:estop_latched")
+    assert_hold_kept(bus, arm, ad, clock, 0.35)
+
+
+def test_arm_fault_while_blocked_keeps_the_squeeze():
+    # spec 5.5 rule 1 with an object held: the arm damps, the gripper keeps squeezing, and a command sent during the
+    # fault (refused: estop_latched) does not let go either
+    bus, arm, ad, clock = blocked_on_object(stuck=("joint3",))
+    away = [0.0, 0.2, 1.3, 0.0, 0.0, 0.0]
+    status = None
+    for i in range(300):
+        ad.on_setpoint(sp(away, seq=10 + i), clock())
+        js, status = ad.tick(clock())
+        clock.sleep(PERIOD)
+        assert arm.gripper.cmd == pytest.approx(0.35, abs=1e-6)
+        if status.estop is not None:
+            break
+    assert status.fault == "tracking_error:joint3" and status.end_effector.state == "blocked"
+    n = len(bus.commands)
+    assert_hold_kept(bus, arm, ad, clock, 0.35, seconds=0.1)
+    ad.on_end_effector(ee(1.0, id="c2"), clock())
+    assert ad.status(clock()).end_effector.fault == "end_effector_refused:estop_latched"
+    assert_hold_kept(bus, arm, ad, clock, 0.35)
+    assert all(c[3] == 0.0 for c in joint_frames(bus, n))  # the arm damps throughout
+
+
+def test_refusal_while_reached_keeps_the_target():
+    bus, arm, ad, clock = make_gripper(opening=1.0)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.5, effort=1.0), clock())
+    status, _ = until_done(ad, clock)
+    assert status.end_effector.state == "reached"
+    cycles(ad, clock, 0.1)
+    bus.stuck.add(GRIPPER)
+    bus.move_gripper_by_hand(0.6)  # pushed: measured 0.6, held at 0.5
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(1.5), clock())
+    assert ad.status(clock()).end_effector.fault == "end_effector_refused:out_of_range"
+    assert_hold_kept(bus, arm, ad, clock, 0.5, kp=G.kp_max)
+
+
+def test_refusal_while_idle_keeps_the_hold():
+    bus, arm, ad, clock = make_gripper(opening=0.6)
+    cycles(ad, clock, 0.1)
+    bus.stuck.add(GRIPPER)
+    bus.move_gripper_by_hand(0.7)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(json.dumps({"id": "c1", "position": 0.0}).encode(), clock())  # no effort key
+    assert ad.status(clock()).end_effector.fault == "end_effector_refused:format"
+    assert_hold_kept(bus, arm, ad, clock, 0.6)
 
 
 def test_command_while_latched_is_refused():

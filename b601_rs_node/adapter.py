@@ -43,11 +43,14 @@ holds where it is, it never opens. Each control cycle, after the read (spec 5.5)
    to the target (``GripperMotor.move``: ramped, its lead bounded); any other state: a fixed hold, chosen when the
    gripper enters that state and kept until a new command or a change of state (``GripperCore``'s own hold follows
    every measurement in ``idle`` and ``failed``: no stiffness against an outside push): ``idle`` at start: the
-   opening measured at start; ``failed`` (a stop, an estop, a refusal, a fault: anything that ends a move) and
-   after the release of a gripper fault: the opening measured in the first cycle that sees it (the last move frame
-   has been carried out by then: no step back open); ``reached``: the target; ``blocked``: ``squeeze`` past the
-   contact toward the target, never past the target, clipped to [0, 1]: a small holding force, not the full
-   target's, so the stall current stays low. The effort is the command's (``None``: the configured default).
+   opening measured at start; ``failed`` by anything that ends a move (a stop, an estop, an arm fault, a command
+   refused while a move runs) and after the release of a gripper fault: the opening measured in the first cycle
+   that sees it (the last move frame has been carried out by then: no step back open); ``reached``: the target;
+   ``blocked``: ``squeeze`` past the contact toward the target, never past the target, clipped to [0, 1]: a small
+   holding force, not the full target's, so the stall current stays low. A command refused while the gripper is not
+   moving (a malformed one, or any one during an estop: ``estop_latched``) keeps the hold it had: ``GripperCore``
+   reports the refusal (``failed``), but the gripper does not let go of what it holds. The effort is the
+   command's (``None``: the configured default).
 
 Rule 4 (at exit the gripper is disabled only with the arm at rest) is ``ArmController.close``'s. ``exit_may_lower``
 is False while a gripper fault is latched or read.
@@ -137,9 +140,17 @@ class B601Adapter:
 
     def on_end_effector(self, value, now: float) -> None:
         """A gripper command as it arrived (``GripperCore`` decodes it, or refuses it); without a gripper nothing."""
-        if self.gripper is not None:
-            self.gripper.on_command(value, now, latched=self.core.latched)
-            self._gripper_hold = None  # a new command (refused ones too): the hold is chosen anew
+        if self.gripper is None:
+            return
+        was_moving = self.gripper.status().state == "moving"
+        self.gripper.on_command(value, now, latched=self.core.latched)
+        ee = self.gripper.status()
+        if ee.state == "failed" and not was_moving:
+            # refused while not moving: GripperCore reports it, the motor keeps its hold (the target, the squeeze,
+            # the earlier fixed hold; still unset: the next cycle fixes it as it would have)
+            self._gripper_key = _state_key(ee)
+        else:  # accepted, or refused while a move ran (that ends the move): the hold is chosen anew
+            self._gripper_hold = None
 
     def on_stop(self, id: str, now: float) -> None:
         self._keep = None  # a stop holds where the arm is
