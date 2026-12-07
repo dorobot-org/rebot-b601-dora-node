@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from conftest import ARM, REPO
-from dora_moveit.description.package import load_package
-from dora_moveit.render.render import render_flow, request_from_preset
+from dora_moveit.description.package import BUILTIN_PACKAGES, load_package
+from dora_moveit.render.render import FlowRequest, render_flow, request_from_preset
 
 FLOWS = ["b601_rs_sim", "b601_rs_fake", "b601_rs_real", "b601_rs_real_full"]
 REAL = ["b601_rs_real", "b601_rs_real_full"]
@@ -47,7 +47,8 @@ def test_the_five_presets():
 def test_arm_inputs_come_only_from_the_gate(name, tmp_path):
     arm = load(name, tmp_path)["arm"]
     inputs = arm["inputs"]
-    assert set(inputs) == ARM_INPUTS | ({"end_effector"} if name == "b601_rs_fake" else set())
+    # the gripper on this node's flows (fake, and real since P9); b601_rs_sim is dora-mujoco, without one
+    assert set(inputs) == ARM_INPUTS | ({"end_effector"} if name != "b601_rs_sim" else set())
     assert inputs["tick"] == "dora/timer/millis/20"
     for port in set(inputs) - {"tick"}:
         assert inputs[port] == f"arm_gate/{port}"
@@ -159,20 +160,43 @@ def test_bus_and_enable_are_pinned():
             assert {"B601_BUS", "B601_ENABLE"} <= set(adapter.pinned) <= set(adapter.env), name
 
 
-def test_gripper_wired_only_on_the_fake_arm(tmp_path):
-    # the fake adapter declares end_effector: {kind: gripper}; the real, real-full and read flows (B601_GRIPPER=0)
-    # have no end_effector input; b601_rs_sim is dora-mujoco, not this node
-    assert load("b601_rs_fake", tmp_path)["arm"]["inputs"]["end_effector"] == "arm_gate/end_effector"
-    for name in REAL + ["b601_rs_read"]:
-        assert "end_effector" not in load(name, tmp_path)["arm"]["inputs"], name
+def test_gripper_wired_on_the_fake_and_the_real_arm(tmp_path):
+    # the fake and (since bring-up P9) the real adapter declare end_effector: {kind: gripper}: the real and real-full
+    # flows drive it too; the read flow (B601_GRIPPER=0, motors off) has no end_effector input; b601_rs_sim is
+    # dora-mujoco, not this node
+    for name in ["b601_rs_fake"] + REAL:
+        assert load(name, tmp_path)["arm"]["inputs"]["end_effector"] == "arm_gate/end_effector", name
+    assert "end_effector" not in load("b601_rs_read", tmp_path)["arm"]["inputs"]
 
 
-@pytest.mark.parametrize("name,value", [("b601_rs_fake", "1"), ("b601_rs_real", "0"), ("b601_rs_real_full", "0"),
+@pytest.mark.parametrize("name,value", [("b601_rs_fake", "1"), ("b601_rs_real", "1"), ("b601_rs_real_full", "1"),
                                         ("b601_rs_read", "0")])
 def test_gripper_env_pinned(name, value, tmp_path, monkeypatch):
     # written into the flow, so whatever the shell exports cannot turn the gripper on (or off)
     monkeypatch.setenv("B601_GRIPPER", "0" if value == "1" else "1")
     assert env(load(name, tmp_path)["arm"])["B601_GRIPPER"] == value
+
+
+BOX = "0.15,-0.25,0.032,0.50,0.25,0.50"  # bring-up P9.2: floor = the measured table (+0.0017 m) + 3 cm; the walls
+
+
+def test_real_command_flow_drives_the_gripper_inside_the_measured_box(tmp_path, monkeypatch):
+    # README "The command flow on the real arm": b601_rs_real with dora-moveit's arm_command app and the box measured
+    # at P9.2, rendered as the README's command renders it; the gripper reaches the arm only through the gate; the
+    # app's ports are the defaults (the real ones), whatever the shell exports
+    for k, v in {"B601_GRIPPER": "0", "B601_BUS": "fake", "B601_ENABLE": "0", "ARM_API_OPERATOR_PORT": "19988",
+                 "ARM_API_APP_PORT": "19989", "ARM_COMMAND_WORKSPACE": ""}.items():
+        monkeypatch.setenv(k, v)
+    packages = [load_package(REPO), load_package(BUILTIN_PACKAGES["arm_command"])]
+    req = FlowRequest(adapter="b601_rs_real", app="arm_command", set={"ARM_COMMAND_WORKSPACE": BOX},
+                      name="b601_rs_command_real")
+    nodes = {n["id"]: n for n in render_flow(packages, req, tmp_path / "ws", python=sys.executable).dataflow["nodes"]}
+    arm, app = env(nodes["arm"]), env(nodes["app"])
+    assert (arm["B601_BUS"], arm["B601_ENABLE"], arm["B601_GRIPPER"]) == ("motorbridge", "1", "1")
+    assert nodes["arm"]["inputs"]["end_effector"] == "arm_gate/end_effector"
+    assert nodes["arm_gate"]["inputs"]["end_effector_in"] == "app/end_effector_request"
+    assert app["ARM_COMMAND_WORKSPACE"] == BOX
+    assert (app["ARM_API_OPERATOR_PORT"], app["ARM_API_APP_PORT"]) == ("9988", "9989")
 
 
 def test_gripper_pinned_on_every_node_adapter():

@@ -55,7 +55,7 @@ def test_gripper_row_read_with_motors_off(stub):  # noqa: F811
     assert {e[0] for e in log if len(e) > 1 and e[1] == GRIPPER_ID} == {"disable"}
     assert sum(1 for e in log if e == ("disable", GRIPPER_ID)) == 2  # once per read
     assert log[-1] == ("close",)
-    # stub motor 7 sits at 0.7 motor rad; the config's open_pos 0.785, closed_pos 0.0 make that opening 0.8917
+    # stub motor 7 sits at 0.7 motor rad; the config's open_pos and closed_pos make that an opening
     opening = (0.7 - HW.gripper.closed_pos) / (HW.gripper.open_pos - HW.gripper.closed_pos)
     rows = [line for line in lines if line.startswith("gripper ")]
     assert len(rows) == 3  # two reads and the summary

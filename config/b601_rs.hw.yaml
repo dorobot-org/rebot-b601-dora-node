@@ -47,23 +47,29 @@ motors:
   - {joint: joint4, can_id: 0x04, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 5.0,  max_gravity_torque: 3.0 , direction: 1.0 , offset: 0.0}
   - {joint: joint5, can_id: 0x05, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  max_gravity_torque: 3.0 , direction: 1.0 , offset: 0.0}
   - {joint: joint6, can_id: 0x06, feedback_id: 0xFD, model: rs-00, kp: 50.0,  kd: 4.0,  max_gravity_torque: 3.0 , direction: 1.0,  offset: 0.0}
-# Gripper (motor 7, RobStride RS00), driven only when the node runs with B601_GRIPPER=1. UNVERIFIED until bring-up
-# step P9: open_pos / closed_pos come from the Seeed plugin (gripper range 0..270 with factor 6, i.e. 45 deg of motor
-# travel, zeroed closed), the gains from its gripper kp 12. Force bound: kp_max * max_lead * stroke = 12 * 0.2 *
-# 0.785 = 1.9 Nm while closing (the plugin caps 3.5 Nm); held after blocked at the default effort: 7.5 * 0.05 *
-# 0.785 = 0.29 Nm (the plugin's hold cap 1.0 Nm).
+# Gripper (motor 7, RobStride RS00), driven only when the node runs with B601_GRIPPER=1. Measured at bring-up P9 on
+# the real B601-RS (2026-12-07, README "P9 results"): P9.1 read open_pos / closed_pos with the motors off, the
+# gripper opened and closed by hand: a stroke of 5.928 rad, 7.55 times the 0.785 rad (45 deg) the Seeed plugin's
+# range gave, so these gains act on 7.55 times the motor travel per opening. The node's force is kp * (command -
+# measured opening) * stroke, so the gains were first scaled down by that ratio (kp 0.4..1.6 from the earlier
+# 3..12), then raised in P9.3 to kp 0.8..2.0 with kd 0.2 and max_speed 0.8: at kp 0.4 (effort 0) the jaws stopped on
+# static friction (blocked at 0.954, 0.13 Nm); with kd 0.1 the full stroke overshot by 0.001; with these values the
+# full stroke at effort 0.5 passed 8/8 with no overshoot (settled within 0.002-0.005, peak 1.15-1.26 Nm, 26 C).
+# Force bounds (kp * opening * stroke): while moving, kp * max_lead * stroke = 0.95 Nm at effort 0, 1.66 Nm at the
+# default effort 0.5, 2.37 Nm at effort 1 (below the 3 Nm bound set at P9 for the RS00); held after blocked, kp *
+# squeeze * stroke = 0.41 Nm at the default effort.
 gripper:
   can_id: 0x07
   feedback_id: 0xFD
   model: rs-00
-  open_pos: 0.785        # motor rad at opening 1 (fully open)
-  closed_pos: 0.0        # motor rad at opening 0 (closed)
-  calibrated: false      # P9 sets true; the real bus refuses to drive the gripper until then
-  kp_min: 3.0            # kp at effort 0 ...
-  kp_max: 12.0           # ... and at effort 1 (linear between)
-  kd: 0.2
-  default_effort: 0.5    # effort null
-  max_speed: 1.0         # opening per second: the command moves toward the target at most this fast
+  open_pos: 5.9112       # motor rad at opening 1 (fully open, measured P9.1 2026-12-07)
+  closed_pos: -0.0169    # motor rad at opening 0 (closed, measured P9.1 2026-12-07; stroke 5.928 rad)
+  calibrated: true       # P9.1 calibrated on real B601-RS (the real bus refuses to drive the gripper while false)
+  kp_min: 0.8            # kp at effort 0 (0.8 * 0.2 * 5.93 = 0.95 Nm) ...
+  kp_max: 2.0            # ... and at effort 1 (2.0 * 0.2 * 5.93 = 2.37 Nm; hold @ 0.5 = 0.41 Nm)
+  kd: 0.2                # P9.3: 0.1 overshot the full stroke by 0.001, 0.2 did not
+  default_effort: 0.5    # effort null (kp 1.4; the effort P9.3 passed at)
+  max_speed: 0.8         # opening per second: smooth arrival without inertia overshoot on 5.93 rad stroke
   max_lead: 0.2          # opening: the command never leads the measured opening by more (bounds the closing force)
   squeeze: 0.05          # opening: held past the contact position while blocked (reduced holding force, rule 3)
   reached_tol: 0.02      # GripperCore: reached within this of the target

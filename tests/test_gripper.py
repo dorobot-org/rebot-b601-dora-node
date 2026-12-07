@@ -53,7 +53,7 @@ def test_move_ramps_at_max_speed():
     for _ in range(25):  # 0.5 s of sends
         t += PERIOD
         cycle(bus, grip, t)
-    assert grip.cmd == pytest.approx(0.5, abs=G.max_speed * PERIOD + 1e-9)
+    assert grip.cmd == pytest.approx(1.0 - G.max_speed * 25 * PERIOD, abs=G.max_speed * PERIOD + 1e-9)
 
 
 def test_ramp_time_step_is_clamped():
@@ -78,7 +78,8 @@ def test_move_never_leads_by_more_than_max_lead():
 
 def test_kp_follows_effort():
     bus, grip = make(start=0.5)
-    for effort, kp in ((0.0, 3.0), (1.0, 12.0), (None, 7.5)):
+    assert G.kp_min < G.kp_max
+    for effort, kp in ((0.0, G.kp_min), (1.0, G.kp_max), (None, G.kp_min + (G.kp_max - G.kp_min) * G.default_effort)):
         grip.hold(0.5, effort)
         grip.send(0.0)
         pos, vel, got_kp, kd, tau = bus.last_gripper_frame()

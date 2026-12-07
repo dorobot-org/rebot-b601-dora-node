@@ -15,7 +15,8 @@ from b601_rs_node.bus import GRIPPER, FakeBus
 from tools import gripper_check
 from tools.gripper_check import gripper_bus, main, run
 
-CAL = replace(HW, gripper=replace(HW.gripper, calibrated=True))  # as after P9.1
+CAL = replace(HW, gripper=replace(HW.gripper, calibrated=True))  # as after P9.1 (the repository's config since)
+UNCAL = replace(HW, gripper=replace(HW.gripper, calibrated=False))  # as before it
 ONLY_GRIPPER = replace(CAL, motors=())  # what the tool puts on the bus
 KP_MIN = CAL.gripper.kp_min
 
@@ -117,7 +118,7 @@ def test_ctrl_c_disables():
 
 
 @pytest.mark.parametrize("why, hw, start, targets, effort", [
-    ("calibrated", HW, 1.0, [0.9], 0.0),  # the repository's config before P9.1
+    ("calibrated", UNCAL, 1.0, [0.9], 0.0),  # a config before P9.1
     ("outside", CAL, 1.3, [1.0], 0.0),  # reads 0.3 past open: the calibration does not match
     ("step", CAL, 1.0, [0.6], 0.0),  # 0.4 from the reading in one step
     ("step", CAL, 1.0, [0.9, 0.5], 0.0),  # 0.4 between two targets
@@ -188,6 +189,10 @@ def test_refused_when_already_too_hot():
     assert bus.enable_calls == 0
 
 
+STUB_OPENING = CAL.gripper.to_opening(0.7)  # the stand-in motorbridge's motor 7 sits at 0.7 rad
+NEAR = STUB_OPENING - 0.1 if STUB_OPENING >= 0.1 else STUB_OPENING + 0.1  # one small step from that reading
+
+
 def test_only_motor_7_on_the_real_bus(stub, monkeypatch):  # noqa: F811
     """The stand-in motorbridge: the bus the tool builds registers motor 7 alone, so the controller's enable_all /
     disable_all and every frame reach motor 7 only; joints 1-6 get nothing, not even a read."""
@@ -195,7 +200,7 @@ def test_only_motor_7_on_the_real_bus(stub, monkeypatch):  # noqa: F811
     made, mb = [], sys.modules["motorbridge"]
     make = mb.Controller
     monkeypatch.setattr(mb, "Controller", lambda channel: made.append(make(channel)) or made[-1])
-    res, lines = go(gripper_bus(CAL, counter=FakeCounter()), targets=(0.8,))  # the stub reads 0.8917
+    res, lines = go(gripper_bus(CAL, counter=FakeCounter()), targets=(NEAR,))
     assert len(made) == 1 and [m.can_id for m in made[0].motors] == [CAL.gripper.can_id]
     # the stub never moves and the counter counts no frame once enabled: link_lost after stale_feedback_ticks
     assert {e[1] for e in log if len(e) > 1} == {CAL.gripper.can_id}
@@ -205,23 +210,25 @@ def test_only_motor_7_on_the_real_bus(stub, monkeypatch):  # noqa: F811
     assert res["verdict"] == "FAIL" and "link_lost" in res["reason"]
 
 
-def test_command_line_refuses_the_uncalibrated_repository_config(stub, monkeypatch):  # noqa: F811
+def test_command_line_refuses_an_uncalibrated_config(stub, monkeypatch, tmp_path, capsys):  # noqa: F811
     log, _ = stub
+    src = (gripper_check.REPO / "config" / "b601_rs.hw.yaml").read_text()
+    assert src.count("calibrated: true") == 1
+    hw_file = tmp_path / "hw.yaml"
+    hw_file.write_text(src.replace("calibrated: true", "calibrated: false"))
     monkeypatch.setattr(gripper_check, "gripper_bus", lambda hw: gripper_bus(hw, counter=FakeCounter()))
-    assert main(["--targets", "0.9"]) == 2
+    assert main(["--hw", str(hw_file), "--targets", f"{NEAR:.4f}"]) == 2
+    assert "gripper_check: REFUSED (gripper.calibrated is false" in capsys.readouterr().out
     assert not ({e[0] for e in log} & MOVES)
 
 
-def test_command_line_runs_on_a_calibrated_config(stub, monkeypatch, tmp_path, capsys):  # noqa: F811
+def test_command_line_runs_on_the_repository_config(stub, monkeypatch, capsys):  # noqa: F811
     log, _ = stub
-    src = (gripper_check.REPO / "config" / "b601_rs.hw.yaml").read_text()
-    hw_file = tmp_path / "hw.yaml"
-    hw_file.write_text(src.replace("calibrated: false", "calibrated: true"))
     monkeypatch.setattr(gripper_check, "gripper_bus", lambda hw: gripper_bus(hw, counter=FakeCounter()))
-    # stub motor 7 reads 0.7 rad: opening 0.8917; one step of 0.09 (the stub never follows: link_lost, FAIL)
-    code = main(["--hw", str(hw_file), "--targets", "0.8", "--pause", "0"])
+    # calibrated since P9.1; one small step from the stub's reading (the stub never follows: link_lost, FAIL)
+    code = main(["--targets", f"{NEAR:.4f}", "--pause", "0"])
     out = capsys.readouterr().out
-    assert code == 1 and "gripper_check: FAIL" in out
+    assert code == 1 and "gripper_check: FAIL" in out and "link_lost" in out
     assert {e[1] for e in log if len(e) > 1} == {CAL.gripper.can_id}
 
 
