@@ -111,12 +111,14 @@ def test_gripper_needs_a_config_section(tmp_path, monkeypatch, bus):
         build_controller({**bus, "B601_GRIPPER": "1", "B601_HW_CONFIG": hw})
 
 
-def test_uncalibrated_gripper_refused_on_the_real_bus(monkeypatch):
-    # the repository config says calibrated: false until bring-up P9: refused before the bus is built or opened
+def test_uncalibrated_gripper_refused_on_the_real_bus(tmp_path, monkeypatch):
+    # a config that says calibrated: false (its own file, whatever the repository's says after bring-up P9):
+    # refused before the bus is built or opened
     monkeypatch.setattr(MotorBridgeBus, "__init__", _never)
     monkeypatch.setattr(MotorBridgeBus, "open", _never)
+    hw = _hw_file(tmp_path, lambda d: d["gripper"].update(calibrated=False))
     with pytest.raises(RuntimeError, match="calibrated") as err:
-        build_controller({"B601_GRIPPER": "1"})
+        build_controller({"B601_GRIPPER": "1", "B601_HW_CONFIG": hw})
     assert "P9" in str(err.value)
 
 

@@ -21,7 +21,8 @@ def _write(tmp_path, mutate):
 
 def test_repository_config_has_an_uncalibrated_gripper():
     g = load_hw_config(CONFIG).gripper
-    assert (g.can_id, g.feedback_id, g.model, g.calibrated) == (0x07, 0xFD, "rs-00", False)
+    assert (g.can_id, g.feedback_id, g.model) == (0x07, 0xFD, "rs-00")
+    assert g.calibrated is False, "bring-up P9 sets calibrated: true on purpose: update this test in that commit"
     assert g.to_opening(g.open_pos) == pytest.approx(1.0) and g.to_opening(g.closed_pos) == pytest.approx(0.0)
     assert g.to_motor(g.to_opening(0.3)) == pytest.approx(0.3)
 
