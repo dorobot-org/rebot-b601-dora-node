@@ -2,6 +2,7 @@
 motorbridge: only motor 7 is ever on the bus, small steps at low effort, refusals before any enable, the end
 always disables."""
 
+import os
 import signal
 import sys
 from dataclasses import replace
@@ -122,12 +123,22 @@ def test_ctrl_c_disables():
     ("step", CAL, 1.0, [0.9, 0.5], 0.0),  # 0.4 between two targets
     ("target", CAL, 1.0, [1.1], 0.0),
     ("effort", CAL, 1.0, [0.9], 1.5),
+    ("smaller", CAL, 0.92, [0.9], 0.0),  # 0.02 from the reading: no motion to see, "reached" at once
+    ("smaller", CAL, 1.0, [0.9, 0.88], 0.0),
 ])
 def test_refused_before_any_enable(why, hw, start, targets, effort):
     bus = fake(start)
     res, lines = go(bus, targets=targets, effort=effort, hw=hw)
     assert res["verdict"] == "REFUSED" and why in res["reason"]
     assert bus.enable_calls == 0 and bus.commands == []
+
+
+@pytest.mark.parametrize("pause", [float("nan"), float("inf"), -1.0, 60.0])
+def test_refused_pause(pause):
+    bus = fake(1.0)
+    res, lines = go(bus, pause=pause)
+    assert res["verdict"] == "REFUSED" and "pause" in res["reason"]
+    assert bus.enable_calls == 0
 
 
 @pytest.mark.parametrize("how", ["silent", "frozen"])
@@ -184,12 +195,13 @@ def test_only_motor_7_on_the_real_bus(stub, monkeypatch):  # noqa: F811
     made, mb = [], sys.modules["motorbridge"]
     make = mb.Controller
     monkeypatch.setattr(mb, "Controller", lambda channel: made.append(make(channel)) or made[-1])
-    res, lines = go(gripper_bus(CAL, counter=FakeCounter()), targets=(0.9,))
+    res, lines = go(gripper_bus(CAL, counter=FakeCounter()), targets=(0.8,))  # the stub reads 0.8917
     assert len(made) == 1 and [m.can_id for m in made[0].motors] == [CAL.gripper.can_id]
     # the stub never moves and the counter counts no frame once enabled: link_lost after stale_feedback_ticks
     assert {e[1] for e in log if len(e) > 1} == {CAL.gripper.can_id}
-    assert ("enable_all",) in log and {e[0] for e in log} & MOVES
-    assert log[-1] == ("close",)
+    assert not [e for e in log if len(e) == 1 and e[0] != "close"]  # no controller-wide enable_all / disable_all
+    assert ("enable", 7) in log and ("mode", 7) in log
+    assert log[-2:] == [("disable", 7), ("close",)]  # the last frame disables motor 7 (it answers it)
     assert res["verdict"] == "FAIL" and "link_lost" in res["reason"]
 
 
@@ -206,8 +218,117 @@ def test_command_line_runs_on_a_calibrated_config(stub, monkeypatch, tmp_path, c
     hw_file = tmp_path / "hw.yaml"
     hw_file.write_text(src.replace("calibrated: false", "calibrated: true"))
     monkeypatch.setattr(gripper_check, "gripper_bus", lambda hw: gripper_bus(hw, counter=FakeCounter()))
-    # stub motor 7 reads 0.7 rad: opening 0.8917; one step of 0.05 (the stub never follows: link_lost, FAIL)
-    code = main(["--hw", str(hw_file), "--targets", "0.85", "--pause", "0"])
+    # stub motor 7 reads 0.7 rad: opening 0.8917; one step of 0.09 (the stub never follows: link_lost, FAIL)
+    code = main(["--hw", str(hw_file), "--targets", "0.8", "--pause", "0"])
     out = capsys.readouterr().out
     assert code == 1 and "gripper_check: FAIL" in out
     assert {e[1] for e in log if len(e) > 1} == {CAL.gripper.can_id}
+
+
+class Closing(FakeBus):
+    """A bus whose close (the disable) fails, raises, or gets a second interrupt while it runs."""
+
+    def __init__(self, how):
+        super().__init__(ONLY_GRIPPER, [], gripper_start=1.0)
+        self.how = how
+
+    def close(self, disable=True):
+        if self.how == "raises":
+            raise OSError("counter socket gone")
+        if self.how == "second SIGINT":
+            os.kill(os.getpid(), signal.SIGINT)  # ignored: the disable goes on
+        sent = super().close(disable)
+        return False if self.how == "fails" else sent
+
+
+@pytest.mark.parametrize("how", ["fails", "raises"])
+def test_a_failed_disable_is_never_a_pass(how):
+    bus = Closing(how)
+    res, lines = go(bus)
+    assert res["verdict"] == "FAIL" and "disable" in res["reason"]
+    assert any("WARNING" in line and "cut the 48 V" in line for line in lines)
+    assert lines[-1].startswith("gripper_check: FAIL")
+
+
+def test_a_second_sigint_during_the_disable_is_ignored():
+    bus = Closing("second SIGINT")
+    fired = []
+
+    def hook(t):
+        if t > 1.2 and not fired:
+            fired.append(t)
+            os.kill(os.getpid(), signal.SIGINT)  # the first press: ends the check
+
+    res, lines = go(bus, sleep_hook=hook)
+    assert res["verdict"] == "FAIL" and "SIGINT" in res["reason"]
+    assert bus.disable_calls >= 1 and not bus.enabled
+    assert any("motor 7 disabled" in line for line in lines)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_sigterm_and_sighup_end_it_like_ctrl_c(sig):
+    bus = fake(1.0)
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    fired = []
+
+    def hook(t):
+        if t > 1.2 and not fired:
+            fired.append(t)
+            os.kill(os.getpid(), sig)
+
+    res, lines = go(bus, sleep_hook=hook)
+    assert res["verdict"] == "FAIL" and sig.name in res["reason"]
+    assert not bus.enabled
+    assert {s: signal.getsignal(s) for s in before} == before  # put back afterwards
+
+
+def test_ctrl_c_before_the_enable_is_a_refusal():
+    class Interrupted(FakeBus):
+        def request(self, joint):
+            raise KeyboardInterrupt
+
+    bus = Interrupted(ONLY_GRIPPER, [], gripper_start=1.0)
+    res, lines = go(bus)
+    assert res["verdict"] == "REFUSED" and "interrupted" in res["reason"]
+    assert bus.enable_calls == 0
+
+
+def test_dead_time_is_not_blocked():
+    # the jaws start following 0.6 s after the step's command (dead time): the node's GripperCore waits its start
+    # grace (1 s) before it calls a gripper that has not moved blocked, and so does the check
+    bus = fake(1.0)
+
+    def hook(t):
+        if 1.0 < t < 1.6:
+            bus.stuck.add(GRIPPER)
+        else:
+            bus.stuck.discard(GRIPPER)
+
+    res, lines = go(bus, sleep_hook=hook)
+    assert res["verdict"] == "PASS", lines
+    assert res["steps"][0]["seconds"] > 0.6
+
+
+def test_blocked_reports_the_gap_and_the_torque_at_the_stop():
+    bus = fake(1.0, obj=0.85)
+    res, lines = go(bus)
+    step = res["steps"][-1]
+    assert step["gap"] == pytest.approx(0.05)  # 0.85 measured, 0.80 commanded
+    g = CAL.gripper
+    assert step["torque_end_nm"] == pytest.approx(g.kp_min * 0.05 * abs(g.open_pos - g.closed_pos), rel=0.01)
+    assert "gap 0.050" in res["reason"]
+
+
+def test_drift_after_reached_fails():
+    bus = fake(1.0)
+    done = []
+
+    def hook(t):  # during step 1's pause the jaws are pushed to 0.95 and stay there
+        if t > 1.15 and not done:
+            done.append(t)
+            bus.move_gripper_by_hand(0.95)
+            bus.stuck.add(GRIPPER)
+
+    res, lines = go(bus, sleep_hook=hook)
+    assert res["verdict"] == "FAIL" and "settled" in res["reason"]
+    assert len(res["steps"]) == 1
