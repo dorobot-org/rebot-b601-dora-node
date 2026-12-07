@@ -46,7 +46,7 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   real arm.
 - The gripper (2026-12-07, the same core; manifest 1.2, contract 1.1 with an end effector): with `B601_GRIPPER=1`
   the node drives motor 7 as the contract's gripper ([The gripper](#the-gripper)); the fake adapter declares it.
-  Without hardware the 344 tests pass, L1 with `--end-effector gripper` passes on the fake arm (E1-E4, also with an
+  Without hardware the 396 tests pass, L1 with `--end-effector gripper` passes on the fake arm (E1-E4, also with an
   object in the gripper's way), the conformance check reaches **L2** with E1-E4 PASS, and the command flow with a
   workspace box drives the fake arm and its gripper through arm_api and moveit-arm-dora-node 0.2.0 (one step of the
   demo did not give the expected result: [results](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). On the
