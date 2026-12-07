@@ -3,7 +3,7 @@
 import pytest
 
 from b601_rs_node.bus import GRIPPER, FakeBus
-from b601_rs_node.gripper import GripperMotor
+from b601_rs_node.gripper import GRIPPER_START_TOL, GripperMotor
 from test_motorbridge_bus import HW
 
 START = [0.0] * 6
@@ -222,3 +222,34 @@ def test_a_new_target_on_the_same_side_of_the_reading_past_open_is_no_reversal()
     grip.move(0.8)
     cycle(bus, grip, 2 * PERIOD)
     assert grip.cmd == pytest.approx(1.2 - 2 * step)
+
+
+def test_the_start_check_is_off_unless_a_tolerance_is_given():
+    bus, grip = make(start=1.5)  # the fake bus: the node gives no tolerance
+    grip.check_start()
+
+
+@pytest.mark.parametrize("start", [1.16, -0.16, 1.5, -1.0])
+def test_the_start_check_refuses_a_reading_past_its_ends_by_more_than_the_tolerance(start):
+    bus, grip = make(start=start, start_tol=GRIPPER_START_TOL)
+    with pytest.raises(RuntimeError, match="P9") as err:
+        grip.check_start()
+    assert f"{start:.3f}" in str(err.value) and "recalibrate" in str(err.value)
+
+
+@pytest.mark.parametrize("start", [1.14, -0.14, 0.0, 0.5, 1.0])
+def test_the_start_check_accepts_a_reading_within_the_tolerance(start):
+    bus, grip = make(start=start, start_tol=GRIPPER_START_TOL)
+    grip.check_start()
+
+
+def test_the_start_check_refuses_a_reading_that_is_not_a_number():
+    bus, grip = make(start=0.5, start_tol=GRIPPER_START_TOL)
+    bus.pos[GRIPPER] = float("nan")
+    grip.measure()
+    with pytest.raises(RuntimeError, match="P9"):
+        grip.check_start()
+
+
+def test_the_start_tolerance_is_0_15():
+    assert GRIPPER_START_TOL == 0.15

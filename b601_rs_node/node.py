@@ -51,7 +51,7 @@ from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
 from b601_rs_node.console import say
 from b601_rs_node.controller import ArmController
-from b601_rs_node.gripper import GripperMotor
+from b601_rs_node.gripper import GRIPPER_START_TOL, GripperMotor
 from b601_rs_node.hwconfig import load_hw_config
 
 REPO = Path(__file__).resolve().parents[1]
@@ -102,7 +102,8 @@ def build_controller(env=os.environ, desc=None, clock: Callable[[], float] = tim
     loaded from ``ROBOT_DESCRIPTION``); ``clock``: the node's monotonic clock. Returns ``(arm, enable)``.
 
     ``B601_GRIPPER=1`` needs the hardware config's ``gripper`` section (``ValueError``) and, on the real bus,
-    ``gripper.calibrated`` true (``RuntimeError``): both checked before the bus is built (or opened)."""
+    ``gripper.calibrated`` true (``RuntimeError``): both checked before the bus is built (or opened). On the real
+    bus the gripper also gets the enable's calibration check (``GRIPPER_START_TOL``, ``GripperMotor.check_start``)."""
     hw_path = Path(env.get("B601_HW_CONFIG", REPO / "config" / "b601_rs.hw.yaml"))
     hw = load_hw_config(hw_path)
     desc = desc if desc is not None else load_description(env)
@@ -134,7 +135,8 @@ def build_controller(env=os.environ, desc=None, clock: Callable[[], float] = tim
 
         gravity = GravityModel(REPO / "arms" / "b601_rs.dynamics.xml")
     grip = GripperMotor(bus, hw.gripper, hw.max_temperature_c, hw.stale_feedback_ticks, hw.tracking_breach_ticks,
-                        period=1.0 / hw.control_hz) if gripper else None
+                        period=1.0 / hw.control_hz,
+                        start_tol=None if fake else GRIPPER_START_TOL) if gripper else None  # the enable's check
     arm = ArmController(bus, hw, [j.lower for j in joints], [j.upper for j in joints],
                         [j.velocity for j in joints], [j.acceleration for j in joints], gravity=gravity,
                         clock=clock, gripper=grip)

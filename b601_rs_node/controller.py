@@ -29,7 +29,9 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   failing bus) is reported, not raised, and never followed by a disable: the motors are left on the last frame
   that reached them (``damp_failed``). It returns what happened (``EXIT_LINES``).
 - ``gripper`` (motor 7, a ``GripperMotor``; ``None``: no gripper, nothing about motor 7 is read or sent): measured
-  with the joints on every read (missing at ``start`` / ``enable``: ``RuntimeError`` naming it, before any enable),
+  with the joints on every read (missing at ``start`` / ``enable``: ``RuntimeError`` naming it, before any enable;
+  at ``enable`` also ``GripperMotor.check_start``, the real bus's calibration check: a reading outside [0, 1] by
+  more than its tolerance raises ``RuntimeError`` before any enable),
   judged apart from the arm (``read`` returns the arm's fault and sets ``gripper_fault``), held where measured from
   ``enable`` on (the reading itself, unclipped: jaws read past a calibrated end are not moved), and its frame (its
   own setting, whatever the arm's kind: it holds while the arm damps) sent after the arm's by every ``drive`` that
@@ -193,6 +195,8 @@ class ArmController:
         """Power the motors (after start): reads again (every joint and the gripper, or nothing is enabled), then
         holds where the arm and the gripper are."""
         self._seed()
+        if self.gripper is not None:
+            self.gripper.check_start()  # the real bus: a reading past an end the config does not explain (P9)
         self.enable_attempted = True  # from here on some motors may be on, even if enabling fails partway
         self.bus.set_mode_mit()
         self.bus.enable_all()

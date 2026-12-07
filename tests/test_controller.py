@@ -11,7 +11,7 @@ from conftest import FakeClock, hw_variant
 
 from b601_rs_node.bus import GRIPPER, FakeBus
 from b601_rs_node.controller import EXIT_BLOCK_S, EXIT_LINES, EXIT_TOTAL_S, FF_RAMP_S, KINDS, ArmController
-from b601_rs_node.gripper import GripperMotor
+from b601_rs_node.gripper import GRIPPER_START_TOL, GripperMotor
 from b601_rs_node.hwconfig import load_hw_config
 
 from conftest import REPO
@@ -991,12 +991,13 @@ def test_a_rest_pose_outside_the_limits_is_refused():
 G = HW.gripper
 
 
-def make_gripper(start_joints=START, opening=1.0, obj=None, silent=(), bus_cls=FakeBus):
+def make_gripper(start_joints=START, opening=1.0, obj=None, silent=(), bus_cls=FakeBus, start_tol=None):
     """The arm with the gripper on motor 7 (the fake gripper at ``opening``; ``obj``: an object a closing gripper
-    stops at)."""
+    stops at; ``start_tol``: the enable's calibration check, as the node sets it on the real bus)."""
     clock = FakeClock()
     bus = bus_cls(HW, start_joints, silent=silent, gripper_start=opening, gripper_object=obj)
-    grip = GripperMotor(bus, G, HW.max_temperature_c, HW.stale_feedback_ticks, HW.tracking_breach_ticks, period=DT)
+    grip = GripperMotor(bus, G, HW.max_temperature_c, HW.stale_feedback_ticks, HW.tracking_breach_ticks, period=DT,
+                        start_tol=start_tol)
     arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep, gripper=grip)
     return bus, arm, grip, clock
 
@@ -1039,6 +1040,31 @@ def test_gripper_silent_at_start_enables_nothing():
     with pytest.raises(RuntimeError, match="no feedback from gripper"):
         arm.enable()
     assert bus.enable_calls == 0 and bus.commands == []
+
+
+@pytest.mark.parametrize("opening", [1.3, -0.2])
+def test_a_gripper_reading_past_its_ends_enables_nothing(opening):
+    # with the real bus's check: motor 7 reads past a calibrated end by more than the tolerance (the config does
+    # not match the gripper): no motor is enabled and nothing is sent, the error says to recalibrate in P9
+    bus, arm, grip, clock = make_gripper(opening=opening, start_tol=GRIPPER_START_TOL)
+    with pytest.raises(RuntimeError, match="P9"):
+        arm.start(enable=True)
+    assert bus.enable_calls == 0 and bus.commands == []
+    assert arm.enable_attempted is False and arm.enabled is False
+    assert arm.close() == "never_enabled" and bus.commands == []
+    # read only first (as P9 itself reads motor 7), then the enable: refused the same way
+    bus, arm, grip, clock = make_gripper(opening=opening, start_tol=GRIPPER_START_TOL)
+    arm.start(enable=False)
+    with pytest.raises(RuntimeError, match="P9"):
+        arm.enable()
+    assert bus.enable_calls == 0 and bus.commands == []
+
+
+def test_a_gripper_reading_within_the_tolerance_enables_and_holds_there():
+    bus, arm, grip, clock = make_gripper(opening=1.1, start_tol=GRIPPER_START_TOL)
+    arm.start(enable=True)
+    assert bus.enable_calls == 1
+    assert opening_of(gripper_frames(bus)[-1]) == pytest.approx(1.1)  # held at the reading, unclipped
 
 
 def test_the_gripper_stale_count_starts_from_zero_at_start():

@@ -46,7 +46,7 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   real arm.
 - The gripper (2026-12-07, the same core; manifest 1.2, contract 1.1 with an end effector): with `B601_GRIPPER=1`
   the node drives motor 7 as the contract's gripper ([The gripper](#the-gripper)); the fake adapter declares it.
-  Without hardware the 396 tests pass, L1 with `--end-effector gripper` passes on the fake arm (E1-E4, also with an
+  Without hardware the 417 tests pass, L1 with `--end-effector gripper` passes on the fake arm (E1-E4, also with an
   object in the gripper's way), the conformance check reaches **L2** with E1-E4 PASS, and the command flow with a
   workspace box drives the fake arm and its gripper through arm_api and moveit-arm-dora-node 0.2.0 (one step of the
   demo did not give the expected result: [results](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). On the
@@ -282,7 +282,8 @@ What it does:
 - **Starts where the arm is.** It reads every joint before enabling (any joint missing: it does not enable), then
   holds that position. It never zeroes, homes or moves the arm on its own; it moves only toward setpoints. With
   the gripper, motor 7 too: it is held at its reading, even one outside 0..1 (jaws past a calibrated end), and
-  moves only toward gripper commands.
+  moves only toward gripper commands. On the real bus a reading more than 0.15 outside 0..1 refuses the enable (no
+  motor on): the config's `open_pos` / `closed_pos` no longer match the gripper, recalibrate in P9.
 - **Follows setpoints within the description.** Each cycle the command moves toward the latest setpoint no faster
   than the description's joint velocity (1.0 rad/s joints 1-3, 1.5 rad/s joints 4-6) and with at most its
   acceleration (none in the description: full speed in 0.5 s), over the measured time since the last cycle. A
@@ -372,7 +373,7 @@ Environment of the node:
 | `B601_FAKE_START` | fake arm only (ignored with a warning otherwise): its start pose, 6 comma-separated angles in rad (default: `home`, all zeros), e.g. `0,-0.022,-0.022,0,0,0` |
 | `B601_HW_CONFIG` | hardware config (default `config/b601_rs.hw.yaml`; the real and read flows write the default) |
 | `B601_GRAVITY` | `"0"`: no gravity feedforward (the real and read flows write `"1"`, the default) |
-| `B601_GRIPPER` | `"1"`: drive the gripper (motor 7, the hardware config's `gripper` section); on the real bus only once the config says `calibrated: true` (P9), else the node refuses to start; anything else: no gripper (default). Pinned by every flow: `"1"` on the fake arm, `"0"` on the real and read flows |
+| `B601_GRIPPER` | `"1"`: drive the gripper (motor 7, the hardware config's `gripper` section); on the real bus only once the config says `calibrated: true` (P9), else the node refuses to start, and only with motor 7 reading within 0.15 of 0..1 at the enable, else no motor is enabled; anything else: no gripper (default). Pinned by every flow: `"1"` on the fake arm, `"0"` on the real and read flows |
 | `B601_FAKE_GRIPPER_OBJECT` | fake gripper only (ignored with a warning otherwise): an opening in (0, 1) where an object stops the gripper closing, e.g. `0.4` (default: none; the fake gripper starts fully open). Not written by any flow: set it on the `dora run` line |
 | `ROBOT_DESCRIPTION` | arm description (default `arms/b601_rs.arm.yaml`) |
 | `ARM_TRUTH_LOG` | optional: the measured positions of every cycle (with the gripper its opening too), for dora-moveit's L1 checks |
@@ -386,6 +387,10 @@ decides (it refuses a malformed command, one out of range or one sent while the 
 `end_effector_refused:<reason>`); the node carries it out on the motor. **Fake arm only for now**: the real and
 read flows pin `B601_GRIPPER: "0"` until bring-up [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm)
 calibrates it, and the node refuses `B601_GRIPPER=1` on the real bus while the config says `calibrated: false`.
+Once it is calibrated, the node still refuses to enable on the real bus when motor 7 reads more than 0.15 outside
+0..1 (`GRIPPER_START_TOL`): the calibration does not match the gripper, and a hold at the reported (clipped)
+opening would move the jaws there in one frame. No motor is enabled, and the error gives the reading and the config's ends and says to
+recalibrate in P9 (`tools/read_state.py --gripper`, motors off). The fake bus has no such check.
 
 - **Opening 0..1.** `position` is the opening, 1 fully open, 0 closed, mapped linearly onto the motor between the
   config's `open_pos` and `closed_pos` (motor rad; `0.785` and `0.0` from Seeed's plugin, unverified until P9).

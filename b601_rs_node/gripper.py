@@ -18,6 +18,10 @@ Opening is the contract's gripper position: 1 fully open, 0 closed (``GripperCfg
   test and the lead bound all use ``raw_opening`` (unclipped): from a reading past a calibrated end the command
   ramps one step at a time and never leads that reading by more than ``max_lead``. ``damp`` is kp 0, kd
   ``cfg.kd``.
+- ``check_start()``: the enable's calibration check, only with a ``start_tol`` (the node gives
+  ``GRIPPER_START_TOL`` on the real bus, none on the fake one). A reading outside [0, 1] by more than ``start_tol``
+  (or not a number) means the config's ``open_pos`` / ``closed_pos`` do not match the gripper: ``RuntimeError``
+  (recalibrate in bring-up P9), raised by ``ArmController.enable`` before any motor is enabled.
 """
 
 from typing import Optional
@@ -25,17 +29,21 @@ from typing import Optional
 from b601_rs_node.bus import GRIPPER
 from b601_rs_node.controller import MAX_DT_PERIODS
 
+GRIPPER_START_TOL = 0.15  # opening: on the real bus, a reading further than this outside [0, 1] refuses the enable
+
 
 class GripperMotor:
     def __init__(self, bus, cfg, max_temperature_c: float, stale_feedback_ticks: int,
-                 tracking_breach_ticks: int, period: float = 0.02):
-        """``period``: the control period (1 / HwConfig.control_hz) the time step is clamped by."""
+                 tracking_breach_ticks: int, period: float = 0.02, start_tol: Optional[float] = None):
+        """``period``: the control period (1 / HwConfig.control_hz) the time step is clamped by; ``start_tol``:
+        ``check_start``'s tolerance (opening), ``None``: no check."""
         self.bus = bus
         self.cfg = cfg
         self.max_temperature_c = max_temperature_c
         self.stale_feedback_ticks = stale_feedback_ticks
         self.tracking_breach_ticks = tracking_breach_ticks
         self.period = period
+        self.start_tol = start_tol
         self.opening = 0.0  # last measured opening, clipped to [0, 1] (what is reported)
         self.raw_opening = 0.0  # unclipped (fault checks, holds where measured, a move's start)
         self.temp_c = 0.0
@@ -82,6 +90,19 @@ class GripperMotor:
         else:
             self._breach = 0
         return None
+
+    def check_start(self) -> None:
+        """The enable's calibration check (module docstring): raises ``RuntimeError`` when the last ``measure`` is
+        outside [0, 1] by more than ``start_tol``; nothing without a ``start_tol``."""
+        if self.start_tol is None:
+            return
+        raw, cfg = self.raw_opening, self.cfg
+        if not -self.start_tol <= raw <= 1.0 + self.start_tol:  # a NaN reading is refused too
+            raise RuntimeError(
+                f"gripper (motor {cfg.can_id}) reads opening {raw:.3f} (motor {cfg.to_motor(raw):.3f} rad), outside "
+                f"[0, 1] by more than {self.start_tol}: the hardware config's open_pos {cfg.open_pos} / closed_pos "
+                f"{cfg.closed_pos} do not match the gripper. Motors not enabled; recalibrate in bring-up step P9 "
+                f"(motors off: tools/read_state.py --gripper)")
 
     def reset_stale(self) -> None:
         """Forget the stale reads counted so far: at start (``ArmController._seed``), as for the joints."""

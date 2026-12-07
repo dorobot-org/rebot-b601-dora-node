@@ -130,6 +130,20 @@ def test_calibrated_gripper_is_built_on_the_real_bus(tmp_path, monkeypatch):
     assert enable is False
 
 
+def test_the_real_bus_checks_the_gripper_reading_at_enable(tmp_path, monkeypatch):
+    from b601_rs_node.gripper import GRIPPER_START_TOL
+
+    monkeypatch.setattr(MotorBridgeBus, "open", _never)  # built, not opened
+    hw = _hw_file(tmp_path, lambda d: d["gripper"].update(calibrated=True))
+    arm, _ = build_controller({"B601_GRIPPER": "1", "B601_HW_CONFIG": hw})
+    assert arm.gripper.start_tol == GRIPPER_START_TOL
+
+
+def test_the_fake_bus_does_not_check_the_gripper_reading():
+    arm, _ = build_controller({"B601_BUS": "fake", "B601_GRIPPER": "1"})
+    assert arm.gripper.start_tol is None
+
+
 def test_fake_gripper_object_from_the_environment():
     from b601_rs_node.bus import GRIPPER
 
