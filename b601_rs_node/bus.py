@@ -10,6 +10,8 @@ from b601_rs_node.console import say
 
 State = Tuple[float, float, float, bool]  # pos, vel, t_mos, fresh
 
+GRIPPER = "gripper"  # the "joint" key of motor 7 in state(), send_mit() and request_all()
+
 
 class MotorBridgeBus:
     """motorbridge Controller on a socketcan channel, one RobStride motor per joint.
@@ -25,14 +27,19 @@ class MotorBridgeBus:
     fresh = at least one since the last poll. It is opened before the motors are enabled.
     """
 
-    def __init__(self, hw, counter=None):
+    def __init__(self, hw, counter=None, gripper: bool = False):
+        if gripper and hw.gripper is None:
+            raise ValueError("the gripper is asked for, but the hardware config has no gripper section")
         self.hw = hw
+        self.has_gripper = gripper
         self._counter = counter
         self._frames: Dict[int, tuple] = {}
         self.ctrl = None
         self.enabled = False
         self.motors: Dict[str, object] = {}
         self._ids = {m.joint: m.can_id for m in hw.motors}
+        if gripper:
+            self._ids[GRIPPER] = hw.gripper.can_id
         self._answered: Dict[str, bool] = {}
 
     def open(self) -> None:
@@ -42,6 +49,9 @@ class MotorBridgeBus:
         self.ctrl = motorbridge.Controller(channel=self.hw.channel)
         for m in self.hw.motors:
             self.motors[m.joint] = self.ctrl.add_robstride_motor(m.can_id, m.feedback_id, m.model)
+        if self.has_gripper:
+            g = self.hw.gripper
+            self.motors[GRIPPER] = self.ctrl.add_robstride_motor(g.can_id, g.feedback_id, g.model)
 
     def set_mode_mit(self) -> None:
         self.disable_all()
@@ -53,6 +63,8 @@ class MotorBridgeBus:
             from b601_rs_node.canwatch import StatusFrameCounter
 
             hosts = {m.feedback_id for m in self.hw.motors}
+            if self.has_gripper:
+                hosts.add(self.hw.gripper.feedback_id)
             if len(hosts) != 1:
                 raise ValueError(f"motors answer to several host IDs {sorted(hosts)}: one expected")
             self._counter = StatusFrameCounter(self.hw.channel, hosts.pop())
@@ -122,10 +134,17 @@ class MotorBridgeBus:
 class FakeBus:
     """An ideal arm: an enabled motor with kp > 0 reaches its MIT target by the next poll."""
 
-    def __init__(self, hw, start_joints, stuck=(), silent=()):
+    def __init__(self, hw, start_joints, stuck=(), silent=(), gripper_start: Optional[float] = None,
+                 gripper_object: Optional[float] = None):
         self.hw = hw
         self.cfg = {m.joint: m for m in hw.motors}
         self.pos = {m.joint: m.to_motor(q) for m, q in zip(hw.motors, start_joints)}
+        self.has_gripper = gripper_start is not None
+        self._object = None  # motor position of the object a closing gripper stops at
+        if self.has_gripper:
+            self.pos[GRIPPER] = hw.gripper.to_motor(gripper_start)
+            if gripper_object is not None:
+                self._object = hw.gripper.to_motor(gripper_object)
         self.stuck, self.silent, self.frozen = set(stuck), set(silent), set()
         self.temps = {}  # joint -> MOS temperature (C); 30 when not set
         self.enabled = False
@@ -158,7 +177,18 @@ class FakeBus:
             return
         for joint, (pos, _vel, kp, _kd, _tau) in self._last.items():
             if kp > 0 and joint not in self.stuck:
-                self.pos[joint] = pos
+                self.pos[joint] = self._blocked_by_object(pos) if joint == GRIPPER else pos
+
+    def _blocked_by_object(self, target):
+        """Closing = moving from the open_pos side toward closed_pos; only then does the object stop it."""
+        g, cur, obj = self.hw.gripper, self.pos[GRIPPER], self._object
+        if obj is None:
+            return target
+        toward_closed = 1.0 if g.closed_pos > g.open_pos else -1.0
+        closing = (target - cur) * toward_closed > 0
+        if closing and (obj - cur) * toward_closed >= 0 and (target - obj) * toward_closed > 0:
+            return obj
+        return target
 
     def state(self, joint):
         if joint in self.silent:
@@ -192,3 +222,12 @@ class FakeBus:
 
     def last_kd(self, joint):
         return self._last[joint][3]
+
+    def gripper_motor_pos(self):
+        return self.pos[GRIPPER]
+
+    def move_gripper_by_hand(self, opening):
+        self.pos[GRIPPER] = self.hw.gripper.to_motor(opening)
+
+    def last_gripper_frame(self):
+        return self._last[GRIPPER]

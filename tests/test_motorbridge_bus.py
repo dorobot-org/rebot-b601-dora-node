@@ -204,3 +204,48 @@ def test_close_without_disable_leaves_the_motors_as_they_are(stub):
     bus.close(disable=False)
     assert ("disable_all",) not in log and ("close",) not in log
     assert counter.closed
+
+
+def test_gripper_motor_added_only_when_asked(stub):
+    log, _ = stub
+    added = []
+    for asked in (False, True):
+        bus = MotorBridgeBus(HW, gripper=asked)
+        assert bus.has_gripper is asked
+        bus.open()
+        added.append([m.can_id for m in bus.ctrl.motors])
+        assert ("gripper" in bus.motors) is asked
+    assert added[0] == [m.can_id for m in HW.motors]
+    assert added[1] == [m.can_id for m in HW.motors] + [0x07]
+
+
+def test_gripper_requires_a_gripper_section(stub):
+    import dataclasses
+
+    with pytest.raises(ValueError, match="gripper"):
+        MotorBridgeBus(dataclasses.replace(HW, gripper=None), gripper=True)
+
+
+def test_gripper_status_frames_counted(stub):
+    counter = FakeCounter()
+    bus = MotorBridgeBus(HW, counter=counter, gripper=True)
+    bus.open()
+    bus.request_all()
+    bus.set_mode_mit()
+    bus.enable_all()
+    counter.pending = {7: (2, 0), 1: (1, 0)}
+    bus.poll()
+    assert bus.state("gripper")[3] is True
+    assert bus.state("joint2")[3] is False
+    bus.poll()
+    assert bus.state("gripper")[3] is False
+
+
+def test_enable_and_disable_cover_the_gripper(stub):
+    log, _ = stub
+    bus = MotorBridgeBus(HW, counter=FakeCounter(), gripper=True)
+    bus.open()
+    log.clear()
+    bus.enable_all()
+    bus.disable_all()
+    assert log == [("enable_all",), ("disable_all",)]  # one call each, no per-motor calls
