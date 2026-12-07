@@ -32,16 +32,19 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   with the joints on every read (missing at ``start`` / ``enable``: ``RuntimeError`` naming it, before any enable),
   judged apart from the arm (``read`` returns the arm's fault and sets ``gripper_fault``), held where measured from
   ``enable`` on, and its frame (its own setting, whatever the arm's kind: it holds while the arm damps) sent after the
-  arm's by every ``drive`` that sends the arm one, so the exit carries it. ``close`` first sets it to hold where
-  measured unless it is damping (its own fault): it neither keeps closing nor opens through the exit; when the exit
-  ends interrupted or ``damp_failed`` its frame is sent once more. It is disabled with the arm, only by
-  ``bus.close()``, i.e. only with the arm at rest (spec 5.5 rule 4); otherwise it is left holding.
+  arm's by every ``drive`` that sends the arm one, so the exit carries it. ``close`` first turns a ``move`` into a
+  hold where measured (its effort kept): stopped while closing or opening, it neither goes on nor opens; a ``hold``
+  (a squeeze on an object included) and a ``damp`` stay as they are through the exit. A gripper fault read during
+  the exit is handled like the arm's own fault there: the lowering stops, and the gripper damps (spec 5.5 rule 2,
+  fail-closed). When the exit ends interrupted or ``damp_failed`` its frame is sent once more. It is disabled with
+  the arm, only by ``bus.close()``, i.e. only with the arm at rest (spec 5.5 rule 4), so a held object is let go at
+  the rest pose; otherwise it is left holding (or damping), and the exit lines say which (``exit_line``).
 """
 
 import time
 from collections import deque
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import numpy as np
 
@@ -63,7 +66,8 @@ EXIT_BLOCK_S = 0.2  # ... for this long: the arm is blocked (a hand under it?): 
 UNTRUSTED_BELOW = 0.1  # rad: a rest joint reading more than this below its lower limit is not trusted as at rest
 FF_RAMP_S = 0.3  # the gravity feedforward ramps from 0 to full over this time, from the first track
 KINDS = ("hold", "track", "estop", "damp", "none")
-# close()'s outcome -> (line for the operator, goes to stderr)
+LEFT_DAMPING = "motors left damping (kp 0)"  # in the lines below; with a gripper it says what motor 7 does too
+# close()'s outcome -> (line for the operator, goes to stderr); ArmController.exit_line: as said with a gripper
 EXIT_LINES = {
     "disabled": ("motors disabled", False),
     "never_enabled": ("read only: the motors were never enabled", False),
@@ -254,12 +258,15 @@ class ArmController:
         while damping leaves the motors damping and is raised again; one while not enabled closes the bus as usual
         (no MIT frame) and is raised again. The warnings cannot raise (``say``).
 
-        The gripper (if any) is first set to hold where it was last measured, unless it is damping (its own fault):
-        stopped while closing or opening, it neither goes on nor opens. The exit's ``drive`` calls carry its frame;
-        the interrupt and ``damp_failed`` paths send it once more after the damp frame. It is disabled only with
-        the others, by ``bus.close()``: only with the arm at rest."""
+        The gripper (if any): a ``move`` is first turned into a hold where it was last measured (its effort kept):
+        stopped while closing or opening, it neither goes on nor opens. A ``hold`` (a squeeze on an object
+        included) and a ``damp`` (its own fault) stay as they are: a held object is let go at the rest pose, not
+        during the lowering. The exit's ``drive`` calls carry its frame; a gripper fault read during the exit damps
+        it (``exit_lower`` stops as for the arm's fault); the interrupt and ``damp_failed`` paths send its frame
+        once more after the damp frame. It is disabled only with the others, by ``bus.close()``: only with the arm
+        at rest."""
         left = None  # None: disable; "damping" / "not_at_rest" / "damp_failed": leave the motors as they are
-        if self.gripper is not None and self.gripper.mode != "damp":
+        if self.gripper is not None and self.gripper.mode == "move":
             self.gripper.hold(self.gripper.opening, self.gripper.effort)
         try:
             if self.enabled:
@@ -273,7 +280,7 @@ class ArmController:
                 elif not self.at_rest():
                     left = "not_at_rest"
                     say(f"[b601_rs] WARNING: arm still but not at rest on its stops ({self._rest_report()}); "
-                        "motors left damping (kp 0), not disabled")
+                        f"{self._left_damping()}, not disabled")
         except Exception as e:  # noqa: BLE001 - exit_damp failed outside its own error handling: never disable
             left = "damp_failed"
             say(f"[b601_rs] WARNING: damping on exit failed: {e!r}")
@@ -288,7 +295,7 @@ class ArmController:
                 self._send_damp(with_gripper=True)
             except Exception:  # noqa: BLE001 - a dead bus: nothing more can reach the motors
                 pass
-            say("[b601_rs] WARNING: interrupted while damping on exit; motors left damping (kp 0) — support the "
+            say(f"[b601_rs] WARNING: interrupted while damping on exit; {self._left_damping()} — support the "
                 "arm and cut the 48 V once it rests")
             self.bus.close(disable=False)
             raise
@@ -314,6 +321,27 @@ class ArmController:
             return "never_enabled"
         return "not_disabled" if sent is False else "disabled"
 
+    def exit_line(self, outcome: str) -> Tuple[str, bool]:
+        """``EXIT_LINES[outcome]`` (line for the operator, goes to stderr); with a gripper, motors left damping are
+        said as the joints damping and what the gripper is left doing (``_left_damping``)."""
+        text, err = EXIT_LINES[outcome]
+        return text.replace(LEFT_DAMPING, self._left_damping()), err
+
+    def _left_damping(self) -> str:
+        """What motors not disabled are left doing: ``LEFT_DAMPING``; with a gripper ``joints left damping (kp 0),
+        gripper holding`` (or ``gripper damping``, after its fault)."""
+        if self.gripper is None:
+            return LEFT_DAMPING
+        return f"joints left damping (kp 0), gripper {'damping' if self.gripper.mode == 'damp' else 'holding'}"
+
+    def _damp_gripper_on_fault(self) -> None:
+        """On exit: a gripper fault from the last ``read`` (``gripper_fault``) damps the gripper (spec 5.5 rule 2,
+        fail-closed; reported once)."""
+        if self.gripper_fault is not None and self.gripper.mode != "damp":
+            self.gripper.damp()
+            say(f"[b601_rs] WARNING: gripper fault on exit: {self.gripper_fault} ({self.gripper.fault_detail}); "
+                "gripper damping (kp 0)")
+
     def exit_lower(self) -> bool:
         """Bring the rest joints under power (kp, gravity feedforward) to their rest positions (joints 2/3 down to
         their stops, joint 4 to its hanging position), the other joints holding: a straight line in joint space, minimum-jerk in time, peak speed ``hw.exit_lower_speed``, the
@@ -328,9 +356,9 @@ class ArmController:
         is not moved; joint 4 starts from where it is measured.
 
         Stops at once, returning False (``close`` then damps), on a hardware fault from ``read`` (``link_lost``,
-        ``tracking_error``, ``over_temperature``), on the arm not following (any joint more than
-        ``EXIT_BLOCK_ERROR`` from its command for ``EXIT_BLOCK_S``: blocked, e.g. by a hand), or on a bus error
-        (reported). An interrupt is raised (``close`` damps and leaves damping)."""
+        ``tracking_error``, ``over_temperature``; the arm's or the gripper's, which then damps), on the arm not
+        following (any joint more than ``EXIT_BLOCK_ERROR`` from its command for ``EXIT_BLOCK_S``: blocked, e.g. by
+        a hand), or on a bus error (reported). An interrupt is raised (``close`` damps and leaves damping)."""
         hw = self.hw
         active = self._mode in ("hold", "track", "estop") and self.cmd is not None
         start = self.cmd.copy() if active else self.q.copy()
@@ -372,8 +400,11 @@ class ArmController:
                 self.drive("track", start + (goal - start) * r, now, clip=False)
                 self.sleep(self.period)
                 fault = self.read(self.clock())
-                if fault is not None:
-                    say(f"[b601_rs] WARNING: lowering on exit stopped: {fault} ({self.fault_detail}); damping")
+                self._damp_gripper_on_fault()
+                if fault is not None or self.gripper_fault is not None:
+                    what = (f"{fault} ({self.fault_detail})" if fault is not None else
+                            f"{self.gripper_fault} ({self.gripper.fault_detail})")
+                    say(f"[b601_rs] WARNING: lowering on exit stopped: {what}; damping")
                     return False
                 err = np.abs(self.cmd - self.q)
                 share = err / self._block_err  # 1.0: at its block limit
@@ -409,7 +440,9 @@ class ArmController:
         A bus error (an ``Exception`` from sending the damp frame or from reading) is handled the same way: the
         cycle's sample does not count (without the damp frame a still reading may be the motors holding), the
         samples so far are dropped and damping goes on until ``max_s``. The first error is reported once and kept
-        in ``exit_error``; stillness is then judged from error-free fresh samples only."""
+        in ``exit_error``; stillness is then judged from error-free fresh samples only.
+
+        The arm's own faults do not change the damping; a gripper fault damps the gripper (``close``)."""
         t0 = self.clock()
         history = deque([(t0, self.q.copy())])
         while True:
@@ -419,14 +452,15 @@ class ArmController:
             fault = None
             try:
                 fault = self.read(now)  # other faults do not matter here: damping is all that is left to do
+                self._damp_gripper_on_fault()  # but a faulty gripper damps too (spec 5.5 rule 2)
             except Exception as e:  # noqa: BLE001 - a bus error: as a missed reading
                 ok = self._exit_failed(e)
             if not ok or fault == "link_lost":
                 history.clear()
                 if now - t0 >= max_s:
                     if ok:
-                        say(f"[b601_rs] WARNING: no feedback for the {max_s:g} s of damping on exit; motors left "
-                            "damping (kp 0) — support the arm and cut the 48 V once it rests")
+                        say(f"[b601_rs] WARNING: no feedback for the {max_s:g} s of damping on exit; "
+                            f"{self._left_damping()} — support the arm and cut the 48 V once it rests")
                     else:
                         say(f"[b601_rs] WARNING: bus error still at the end of the {max_s:g} s of damping on exit; "
                             "motors not disabled — support the arm and cut the 48 V once it rests")
@@ -438,7 +472,7 @@ class ArmController:
             if history[0][0] <= now - still_s and all(np.max(np.abs(q - self.q)) < still_eps for _, q in history):
                 return True
             if now - t0 >= max_s:
-                say(f"[b601_rs] WARNING: arm still sinking after {max_s:g} s; motors left damping (kp 0) — "
+                say(f"[b601_rs] WARNING: arm still sinking after {max_s:g} s; {self._left_damping()} — "
                     "support the arm and cut the 48 V once it rests")
                 return False
 

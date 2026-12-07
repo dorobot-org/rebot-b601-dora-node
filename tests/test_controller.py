@@ -10,7 +10,7 @@ import pytest
 from conftest import FakeClock, hw_variant
 
 from b601_rs_node.bus import GRIPPER, FakeBus
-from b601_rs_node.controller import EXIT_BLOCK_S, EXIT_TOTAL_S, FF_RAMP_S, KINDS, ArmController
+from b601_rs_node.controller import EXIT_BLOCK_S, EXIT_LINES, EXIT_TOTAL_S, FF_RAMP_S, KINDS, ArmController
 from b601_rs_node.gripper import GripperMotor
 from b601_rs_node.hwconfig import load_hw_config
 
@@ -1104,7 +1104,7 @@ def test_stop_while_closing_holds_through_the_exit(obj):
     assert arm.at_rest()
 
 
-def test_arm_not_at_rest_leaves_the_gripper_holding():
+def test_arm_not_at_rest_leaves_the_gripper_holding(capsys):
     # still but lifted (friction): the arm is left damping, nothing is disabled, the gripper keeps holding
     bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0)
     arm.start(enable=True)
@@ -1115,6 +1115,7 @@ def test_arm_not_at_rest_leaves_the_gripper_holding():
     pos, _vel, kp, _kd, _tau = bus.last_gripper_frame()
     assert kp > 0.0 and G.to_opening(pos) == pytest.approx(0.6) and grip.mode == "hold"
     assert bus.commands[-1][0] == GRIPPER
+    assert "joints left damping (kp 0), gripper holding, not disabled" in capsys.readouterr().err
 
 
 class InterruptAtBus(FakeBus):
@@ -1129,7 +1130,7 @@ class InterruptAtBus(FakeBus):
         super().send_mit(joint, pos, vel, kp, kd, tau)
 
 
-def test_interrupted_exit_sends_the_gripper_hold_once_more():
+def test_interrupted_exit_sends_the_gripper_hold_once_more(capsys):
     # an interrupt in the exit's first drive, before the gripper's frame: motor 7 would be left on its last closing
     # frame; it gets its hold (where measured) once more, after the arm's damp frames, and nothing is disabled
     bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0, bus_cls=InterruptAtBus)
@@ -1145,6 +1146,7 @@ def test_interrupted_exit_sends_the_gripper_hold_once_more():
     pos, _vel, kp, _kd, _tau = bus.last_gripper_frame()
     assert kp > 0.0 and G.to_opening(pos) == pytest.approx(0.6)
     assert bus.commands[-1][0] == GRIPPER
+    assert "interrupted while damping on exit; joints left damping (kp 0), gripper holding" in capsys.readouterr().err
 
 
 class FailingDampGripperBus(FakeBus):
@@ -1203,3 +1205,96 @@ def test_without_gripper_nothing_changes():
     assert arm.gripper_fault is None
     assert arm.close(lower=True) == "disabled"
     assert bus.commands and gripper_frames(bus) == []
+    assert all(arm.exit_line(outcome) == EXIT_LINES[outcome] for outcome in EXIT_LINES)  # the lines verbatim
+
+
+def test_a_squeeze_hold_is_kept_through_the_exit_until_the_disable_at_rest():
+    # a hold past the contact (the squeeze after blocked) is not a move: close() keeps its command and kp through
+    # the lowering and the damping, so a held object is let go at the rest pose (rule 4), not during the lowering
+    bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=0.4, obj=0.4, bus_cls=DisableRecordingBus)
+    arm.start(enable=True)
+    grip.hold(0.35)
+    control_cycles(arm, clock, 5, LIFTED)
+    kp = bus.last_gripper_frame()[2]
+    assert grip.opening == pytest.approx(0.4) and kp > 0.0  # squeezing the object
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    arm_frames = [c for c in bus.commands[n:] if c[0] != GRIPPER]
+    frames = gripper_frames(bus, n)
+    assert any(c[3] > 0.0 for c in arm_frames) and any(c[3] == 0.0 for c in arm_frames)  # lowered, then damped
+    assert len(frames) == len(arm_frames) / len(HW.joints)
+    assert all(opening_of(f) == pytest.approx(0.35) and f[3] == kp for f in frames)
+    assert grip.mode == "hold" and grip.cmd == pytest.approx(0.35)
+    assert bus.disable_calls == 1 and bus.frames_at_disable == len(bus.commands) and arm.at_rest()
+
+
+class FaultAtBus(FakeBus):
+    """From poll number ``at`` on (counting every poll), ``motor`` overheats (``how`` "hot") or falls silent."""
+
+    at = motor = how = None
+
+    def poll(self):
+        super().poll()
+        if self.at is not None and self._tick >= self.at:
+            if self.how == "hot":
+                self.temps[self.motor] = HW.max_temperature_c + 10.0
+            else:
+                self.silent.add(self.motor)
+
+
+def lower_until_a_fault(motor, how, after=10):
+    """close(lower=True) of the LIFTED arm with the gripper holding at 0.5; ``motor`` faults (``how``) at the
+    ``after``-th read of the lowering. Returns bus, grip, outcome and the frames of the exit."""
+    bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=0.5, bus_cls=FaultAtBus)
+    arm.start(enable=True)
+    bus.motor, bus.how, bus.at = motor, how, bus._tick + after
+    n = len(bus.commands)
+    outcome = arm.close(lower=True)
+    return bus, grip, outcome, bus.commands[n:]
+
+
+@pytest.mark.parametrize("how", ["hot", "silent"])
+def test_a_gripper_fault_while_lowering_stops_it_as_an_arm_fault_and_damps_the_gripper(how, capsys):
+    # spec 5.5 rule 2, fail-closed: the lowering stops at the same read as for a fault of joint 3, and the gripper
+    # damps (kp 0) from the next frame on; the arm, still lifted, is left damping, nothing is disabled
+    _, _, _, arm_ref = lower_until_a_fault("joint3", how)
+    capsys.readouterr()
+    bus, grip, outcome, frames = lower_until_a_fault(GRIPPER, how)
+    lowering = [c for c in frames if c[0] != GRIPPER and c[3] > 0.0]
+    assert lowering and len(lowering) == len([c for c in arm_ref if c[0] != GRIPPER and c[3] > 0.0])
+    assert len(lowering) == 10 * len(HW.joints)  # stopped at the fault's read
+    kps = [c[3] for c in frames if c[0] == GRIPPER]
+    assert all(k > 0.0 for k in kps[:10]) and kps[10:] and all(k == 0.0 for k in kps[10:])  # held, then damped
+    assert grip.mode == "damp" and bus.last_gripper_frame()[2] == 0.0
+    assert outcome == "not_at_rest" and bus.disable_calls == 0 and bus.enabled is True
+    err = capsys.readouterr().err
+    fault = "over_temperature:gripper" if how == "hot" else "link_lost"
+    assert f"lowering on exit stopped: {fault} (" in err and "gripper" in err.split("lowering on exit stopped")[1]
+    assert f"gripper fault on exit: {fault}" in err
+    assert "joints left damping (kp 0), gripper damping, not disabled" in err
+
+
+def test_a_gripper_fault_while_damping_on_exit_damps_the_gripper(capsys):
+    # the arm at rest (no lowering): the gripper faults while the arm damps; it damps, the arm's damping goes on and
+    # it is disabled at rest as usual, the gripper with it
+    bus, arm, grip, clock = make_gripper(start_joints=REST, opening=0.5, bus_cls=FaultAtBus)
+    arm.start(enable=True)
+    bus.motor, bus.how, bus.at = GRIPPER, "hot", bus._tick + 3
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    held = [c[3] > 0.0 for c in gripper_frames(bus, n)]
+    assert held == sorted(held, reverse=True) and True in held and False in held  # held, then damped to the end
+    assert grip.mode == "damp" and bus.disable_calls == 1
+    assert "gripper fault on exit: over_temperature:gripper" in capsys.readouterr().err
+
+
+def test_exit_lines_say_what_the_gripper_is_left_doing():
+    bus, arm, grip, clock = make_gripper()
+    arm.start(enable=True)
+    assert arm.exit_line("damping") == ("WARNING: joints left damping (kp 0), gripper holding, not disabled: support "
+                                        "the arm and cut the 48 V once it rests", True)
+    grip.damp()
+    assert ("arm not at rest on its stops: joints left damping (kp 0), gripper damping, not disabled — support the "
+            "arm") in arm.exit_line("not_at_rest")[0]
+    for outcome in ("disabled", "never_enabled", "not_disabled", "damp_failed"):  # nothing said about damping
+        assert arm.exit_line(outcome) == EXIT_LINES[outcome]

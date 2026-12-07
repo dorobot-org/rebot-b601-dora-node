@@ -41,7 +41,7 @@ from typing import Callable, Optional, Tuple
 from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
 from b601_rs_node.console import say
-from b601_rs_node.controller import EXIT_LINES, ArmController
+from b601_rs_node.controller import ArmController
 from b601_rs_node.hwconfig import load_hw_config
 
 REPO = Path(__file__).resolve().parents[1]
@@ -222,7 +222,7 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
         finally:
             if ports is not None:
                 ports.close()
-        text, warn = EXIT_LINES[outcome]
+        text, warn = arm.exit_line(outcome)  # with a gripper: what motor 7 is left doing too
         say(f"[b601_rs] {text}", err=warn)
 
 if __name__ == "__main__":
