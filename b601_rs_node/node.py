@@ -228,13 +228,18 @@ class ContractPorts:
             self.last_status, self.last_status_t = key, now
 
     def _log(self, s) -> None:
-        temp = self.adapter.max_temp_c
+        """One line when the status changes: the requests, the fault and what it is (the detail of whoever read
+        it: the arm or the gripper), the joints' highest MOS temperature and, with a gripper, motor 7's."""
+        gripper = self.adapter.arm.gripper
+        temp = f"max_temp_c={self.adapter.max_temp_c}"
+        if gripper is not None:
+            temp += f" gripper_temp_c={gripper.temp_c}"
         line = (f"enabled={s.enabled} estop={s.estop and (s.estop.reason, s.estop.state)} "
                 f"stop={s.stop and (s.stop.id, s.stop.state)} release={s.release and (s.release.id, s.release.state)} "
                 f"fault={s.fault}")
         if line != self._last_log:
-            detail = self.adapter.arm.fault_detail if s.fault and s.estop else None
-            print(f"[b601_rs] {line} max_temp_c={temp}" + (f" ({detail})" if detail else ""), flush=True)
+            detail = self.adapter.fault_detail(s.fault) if s.fault and s.estop else None
+            print(f"[b601_rs] {line} {temp}" + (f" ({detail})" if detail else ""), flush=True)
             self._last_log = line
 
     def close(self) -> None:

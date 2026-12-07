@@ -248,13 +248,17 @@ def request(port, value):
 
 
 class StubNode:
-    """A dora Node that yields `events` (each tick 20 ms later on `clock`) and records what is sent."""
+    """A dora Node that yields `events` (each tick 20 ms later on `clock`) and records what is sent. A ``do(fn)``
+    event is not yielded: ``fn(arm)`` runs there instead, on the arm the node built (``built[0]``)."""
 
-    def __init__(self, events, clock):
-        self.events, self.clock, self.sent = list(events), clock, []
+    def __init__(self, events, clock, built=None):
+        self.events, self.clock, self.sent, self.built = list(events), clock, [], built
 
     def __iter__(self):
         for ev in self.events:
+            if ev["type"] == "DO":
+                ev["fn"](self.built[0])
+                continue
             if ev["type"] == "INPUT" and ev["id"] == "tick":
                 self.clock.sleep(TICK_S)
             yield ev
@@ -263,13 +267,18 @@ class StubNode:
         self.sent.append((self.clock(), port, value))
 
 
+def do(fn):
+    """A stub-Node event that runs ``fn(arm)`` between the others (e.g. a fault made on the fake bus)."""
+    return {"type": "DO", "fn": fn}
+
+
 def run_node(monkeypatch, events, env=None, enable=True, start=None):
     """main() on the fake arm with a stub Node; returns (node, the arm)."""
     import b601_rs_node.node as node_mod
 
     built = _fake_arm(monkeypatch, enable, start)
     clock = FakeClock(100.0)
-    node = StubNode(events + [{"type": "STOP"}], clock)
+    node = StubNode(events + [{"type": "STOP"}], clock, built)
     node_mod.main(node_factory=lambda: node, env={"B601_BUS": "fake", "B601_ENABLE": "1", **(env or {})},
                   clock=clock, wall=clock)
     return node, built[0]
@@ -606,3 +615,62 @@ def test_silent_gripper_at_start_enables_no_motor(monkeypatch):
         node_mod.main(node_factory=lambda: StubNode([], clock),
                       env={"B601_BUS": "fake", "B601_ENABLE": "1", **GRIPPER_ENV}, clock=clock, wall=clock)
     assert built[0].bus.enable_calls == 0 and built[0].bus.enabled is False
+
+
+# ---------------------------------------------------------------- the node's fault line (ruling T6-a)
+
+def ticks(n):
+    return [tick() for _ in range(n)]
+
+
+def status_lines(out):
+    """The node's status log lines (printed when the status changes)."""
+    return [line for line in out.splitlines() if line.startswith("[b601_rs] enabled=")]
+
+
+def test_fault_line_without_a_gripper_is_unchanged(monkeypatch, capsys):
+    hot = do(lambda arm: arm.bus.temps.update(joint3=75.0))
+    run_node(monkeypatch, ticks(3) + [hot] + ticks(3))
+    assert ("[b601_rs] enabled=True estop=('over_temperature:joint3', 'issued') stop=None release=None "
+            "fault=over_temperature:joint3 max_temp_c=75.0 (joint3 75.0 C (above 70.0 C))"
+            ) in status_lines(capsys.readouterr().out)
+
+
+def test_gripper_fault_line_names_the_gripper(monkeypatch, capsys):
+    from b601_rs_node.bus import GRIPPER
+
+    hot = do(lambda arm: arm.bus.temps.update({GRIPPER: 75.0}))
+    run_node(monkeypatch, ticks(3) + [hot] + ticks(3), env=GRIPPER_ENV)
+    lines = status_lines(capsys.readouterr().out)
+    assert "max_temp_c=30.0 gripper_temp_c=30.0" in lines[0]  # motor 7's MOS temperature, named, with the joints'
+    assert ("estop=('over_temperature:gripper', 'issued') stop=None release=None fault=over_temperature:gripper "
+            "max_temp_c=30.0 gripper_temp_c=75.0 (gripper 75.0 C (above 70.0 C))") in "\n".join(lines)
+
+
+def _silence(motor):
+    return do(lambda arm: arm.bus.silent.add(motor))
+
+
+def _unsilence(motor):
+    return do(lambda arm: arm.bus.silent.discard(motor))
+
+
+@pytest.mark.parametrize("first, then", [("gripper", "joint3"), ("joint3", "gripper")])
+def test_fault_line_shows_the_current_faults_detail(monkeypatch, capsys, first, then):
+    # both faults are link_lost: only the detail tells the gripper's from the arm's; the first one's never stays
+    events = ticks(3) + [_silence(first)] + ticks(3) + [_unsilence(first)] + ticks(1)
+    events += [request("release", encode_request("r1"))] + ticks(3) + [_silence(then)] + ticks(3)
+    run_node(monkeypatch, events, env=GRIPPER_ENV)
+    lines = [line for line in status_lines(capsys.readouterr().out) if "fault=link_lost" in line]
+    before = [line for line in lines if "release=None" in line]
+    after = [line for line in lines if "release=('r1', 'done')" in line]
+    assert before and all(line.endswith(f"(no feedback from {first})") for line in before)
+    assert after and all(line.endswith(f"(no feedback from {then})") for line in after)
+
+
+def test_fault_line_with_both_faults_in_one_read_shows_both(monkeypatch, capsys):
+    from b601_rs_node.bus import GRIPPER
+
+    run_node(monkeypatch, ticks(3) + [_silence("joint3"), _silence(GRIPPER)] + ticks(3), env=GRIPPER_ENV)
+    lines = [line for line in status_lines(capsys.readouterr().out) if "fault=link_lost" in line]
+    assert lines and all(line.endswith("(no feedback from joint3; no feedback from gripper)") for line in lines)

@@ -54,6 +54,10 @@ holds where it is, it never opens. Each control cycle, after the read (spec 5.5)
 
 Rule 4 (at exit the gripper is disabled only with the arm at rest) is ``ArmController.close``'s. ``exit_may_lower``
 is False while a gripper fault is latched or read.
+
+``fault_detail(fault)`` says in words what the hardware fault in ``arm_status.fault`` is: the detail of the reader that
+read it (the arm's or the gripper's, both when both were read in the same cycle), so a gripper ``link_lost`` is told
+apart from the arm's and an earlier fault's detail is never shown for a later one.
 """
 
 import dataclasses
@@ -110,6 +114,9 @@ class B601Adapter:
         # core holds that target the motors keep their command (see _what_to_send)
         self._keep: Optional[list] = None
         self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
+        # (reason, detail) of the hardware fault last given to the core: the reason is the status's fault from then on
+        # until the core clears it or another fault replaces it (see fault_detail)
+        self._reported: Optional[Tuple[str, str]] = None
         self.gripper: Optional[GripperCore] = None  # the end effector's contract logic (start_gripper)
         self._gripper_read_fault: Optional[str] = None  # the gripper's fault the last read reported (None: none)
         self._gripper_damped = False  # a gripper fault latched the arm: the gripper damps until a release
@@ -173,6 +180,7 @@ class B601Adapter:
         still = self._read_fault if self._read_fault is not None else self._gripper_read_fault
         if still is not None:  # the fault is still there: latch again before anyone sees it released
             self.core.on_fault(still, latch=True, now=now)
+            self._reported = (still, self._read_detail())
             return
         # held (not damped, not after a hardware fault): keep holding there
         if not self._hw_fault and self.arm.mode in ("hold", "estop") and self.arm.cmd is not None:
@@ -219,11 +227,30 @@ class B601Adapter:
             if not self._gripper_damped:  # once per latch: a command refused meanwhile keeps its refusal
                 self._gripper_damped = True
                 self.gripper.on_hardware_fault(gripper_fault, now)
+        if fault is not None or gripper_fault is not None:  # the core's fault is the last one given: the gripper's
+            self._reported = (gripper_fault if gripper_fault is not None else fault, self._read_detail())
         kind, target = self._what_to_send(now)
         self._set_gripper(now)
         self.arm.drive(kind, target, now)
         state = JointState(self.wall(), {self.chain: ChainState(self.names, tuple(float(x) for x in q), None)})
         return state, self.status(now)
+
+    def _read_detail(self) -> str:
+        """The last read's fault details in words: the arm's, the gripper's, or both (joined by ``"; "``)."""
+        details = []
+        if self._read_fault is not None:
+            details.append(self.arm.fault_detail)
+        if self._gripper_read_fault is not None:
+            details.append(self.arm.gripper.fault_detail)
+        return "; ".join(d for d in details if d)
+
+    def fault_detail(self, fault: Optional[str]) -> Optional[str]:
+        """What ``fault`` (an ``arm_status`` fault) is in words when it is the hardware fault last given to the core
+        (e.g. ``"no feedback from gripper"``, ``"joint3 75.0 C (above 70.0 C)"``); None for anything else (none, a
+        refused setpoint)."""
+        if self._reported is not None and fault == self._reported[0]:
+            return self._reported[1] or None
+        return None
 
     def _what_to_send(self, now: float) -> Tuple[str, Optional[np.ndarray]]:
         cmd = self.core.command(now)
