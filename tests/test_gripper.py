@@ -157,3 +157,18 @@ def test_move_starts_from_the_measured_opening_not_a_held_command():
     grip.move(1.0)
     grip.send(0.0)
     assert grip.cmd == pytest.approx(0.5 + G.max_speed * PERIOD)
+
+
+def test_move_reversal_restarts_from_the_measured_opening():
+    bus, grip = make(start=1.0, obj=0.6)
+    grip.move(0.0)
+    t = 0.0
+    for _ in range(200):  # closes onto the object: cmd ends max_lead below the contact
+        t += PERIOD
+        cycle(bus, grip, t)
+    assert grip.cmd == pytest.approx(0.6 - G.max_lead)
+    grip.move(1.0)  # open at once
+    t += PERIOD
+    cycle(bus, grip, t)
+    assert grip.cmd >= grip.opening - 1e-9
+    assert grip.cmd == pytest.approx(0.6 + G.max_speed * PERIOD)

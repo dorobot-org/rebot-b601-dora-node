@@ -11,8 +11,8 @@ Opening is the contract's gripper position: 1 fully open, 0 closed (``GripperCfg
   ``hold`` commands the opening given. ``move`` ramps the command toward the target at ``max_speed`` per second
   of measured time since the last ``send`` (the step clamped to ``MAX_DT_PERIODS`` periods, as the arm's
   ``drive``), and never more than ``max_lead`` ahead of the measured opening in the direction of travel: that
-  bounds the closing force on an object (kp * lead). A ``move`` that follows anything but a ``move`` starts from
-  the measured opening, not from an earlier (squeezed) command. ``damp`` is kp 0, kd ``cfg.kd``.
+  bounds the closing force on an object (kp * lead). A ``move`` that follows anything but a ``move``, or that reverses
+  direction, starts from the measured opening, not from an earlier (squeezed or leading) command. ``damp`` is kp 0, kd ``cfg.kd``.
 """
 
 from typing import Optional
@@ -83,9 +83,13 @@ class GripperMotor:
         self.mode, self.cmd, self.effort = "hold", opening, effort
 
     def move(self, opening: float, effort: Optional[float] = None) -> None:
-        if self.mode != "move":
-            self.cmd = self.opening  # the ramp starts from where the gripper is
-        self.mode, self._target, self.effort = "move", min(max(opening, 0.0), 1.0), effort
+        target = min(max(opening, 0.0), 1.0)
+        # The ramp starts from where the gripper is: when the previous setting was not a move, and on a reversal
+        # (the target on the other side of the measured opening than the command, e.g. opening right after a close
+        # stalled on an object, with the command max_lead past the contact): no wait for the command to come back.
+        if self.mode != "move" or self.cmd is None or (target - self.opening) * (self.cmd - self.opening) < 0:
+            self.cmd = self.opening
+        self.mode, self._target, self.effort = "move", target, effort
 
     def damp(self) -> None:
         self.mode = "damp"
