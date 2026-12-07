@@ -127,7 +127,8 @@ class B601Adapter:
         # for; None: fix a new one in the next cycle
         self._gripper_hold: Optional[float] = None
         self._gripper_key: Optional[tuple] = None
-        self._read_ns: Optional[int] = None  # the newest ``q_read_ns`` produced (never decreases)
+        # the newest status read time produced (never decreases): ``q_read_ns``; with a gripper ``gripper_read_ns``
+        self._read_ns: Optional[int] = None
         self._read_unc = 0  # its uncertainty (ns)
         self._q_unc: Optional[int] = None  # the uncertainty of the ``q_read_ns`` the last ``tick`` returned
 
@@ -215,8 +216,9 @@ class B601Adapter:
 
     @property
     def read_ns(self) -> Optional[int]:
-        """The read time of the newest measurement (the stamp of an ``arm_status``); None before the first
-        complete read."""
+        """The read time of the newest measurement the status is based on (the stamp of an ``arm_status``): the
+        joints' (``q_read_ns``); with a gripper, when its opening (``end_effector.position``) was read
+        (``ArmController.gripper_read_ns``). None before the first complete read."""
         return self._read_ns
 
     @property
@@ -240,8 +242,12 @@ class B601Adapter:
         gripper_fault = self._gripper_read_fault = self.arm.gripper_fault
         q = self.arm.q.copy()
         read_ns, self._q_unc = self.arm.q_read_ns, self.arm.q_read_uncertainty_ns
-        if read_ns is not None and (self._read_ns is None or read_ns >= self._read_ns):
-            self._read_ns, self._read_unc = read_ns, self._q_unc
+        if self.arm.gripper is None:
+            status_ns, status_unc = read_ns, self._q_unc
+        else:  # contract 1.2: with a gripper the status is stamped with when end_effector.position was read
+            status_ns, status_unc = self.arm.gripper_read_ns, self.arm.gripper_read_uncertainty_ns
+        if status_ns is not None and (self._read_ns is None or status_ns >= self._read_ns):
+            self._read_ns, self._read_unc = status_ns, status_unc
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:
             self._hw_fault, self._keep = True, None

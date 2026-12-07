@@ -8,7 +8,8 @@ What to do (start, refuse, latch, release) is decided by the contract core (``b6
   request) with one status frame. A fresh frame is taken as the answer to the motor's latest request, so its frame
   time is the ``CLOCK_MONOTONIC`` ns just before that request went out (the position is measured at or after it),
   with the time to the end of the poll that received it as its uncertainty. This holds while a motor answers before
-  its next request (one control period, 20 ms); a later answer would be stamped up to one period late.
+  its next request (one control period, 20 ms); a later answer would be stamped up to one period late. The gripper
+  (motor 7) gets its frame time the same way, from its own read request and frames (``gripper_read_ns``).
 - ``read(now)`` reads once and judges the feedback: ``"link_lost"`` (a motor missing, or no fresh feedback for
   ``stale_feedback_ticks`` reads in a row), ``"over_temperature:<joint>"`` (above ``max_temperature_c``),
   ``"tracking_error:<joint>"`` (command and measurement further apart than ``max_tracking_error`` for
@@ -141,6 +142,9 @@ class ArmController:
         self._sent_ns: list = [None] * n  # per motor: ns just before its latest request went out (MIT or read)
         self._frame_ns: list = [None] * n  # per motor: the frame time of its newest fresh answer (None: none yet)
         self._frame_unc: list = [0] * n  # per motor: that frame time's uncertainty (ns)
+        self._g_sent_ns: Optional[int] = None  # the same three for the gripper (motor 7)
+        self._g_frame_ns: Optional[int] = None
+        self._g_frame_unc = 0
         self._breach = 0
         self.exit_error: Optional[BaseException] = None  # the first bus error while damping on exit
         self._ff_on = False  # the gravity feedforward has been started (first track, or start_feedforward)
@@ -155,7 +159,9 @@ class ArmController:
             if self.bus.request(m.joint):
                 self._sent_ns[i] = t
         if self.gripper is not None:
-            self.bus.request(GRIPPER)
+            t = self.mono_ns()
+            if self.bus.request(GRIPPER):
+                self._g_sent_ns = t
         self.bus.poll()
         poll_ns = self.mono_ns()
         missing = []
@@ -176,8 +182,12 @@ class ArmController:
             self.q[i] = m.to_joint(pos)
             self.qd[i] = m.direction * vel
             self.temps[i] = t_mos
-        if self.gripper is not None and not self.gripper.measure():
-            missing.append(GRIPPER)
+        if self.gripper is not None:
+            if not self.gripper.measure():
+                missing.append(GRIPPER)
+            elif self.gripper.fresh and self._g_sent_ns is not None:  # as for a joint above
+                self._g_frame_ns = self._g_sent_ns
+                self._g_frame_unc = poll_ns - self._g_sent_ns
         return missing
 
     @property
@@ -196,6 +206,19 @@ class ArmController:
         if oldest is None:
             return None
         return max(u for t, u in zip(self._frame_ns, self._frame_unc) if t == oldest)
+
+    @property
+    def gripper_read_ns(self) -> Optional[int]:
+        """CLOCK_MONOTONIC ns of the gripper's newest fresh feedback frame (the time its request went out): when its
+        opening was read (contract 1.2: the ``arm_status`` stamp with a gripper). None without a gripper or before
+        its first fresh frame."""
+        return None if self.gripper is None else self._g_frame_ns
+
+    @property
+    def gripper_read_uncertainty_ns(self) -> Optional[int]:
+        """The uncertainty of ``gripper_read_ns`` (from its request going out to the end of the poll that received
+        it); None with it."""
+        return None if self.gripper_read_ns is None else self._g_frame_unc
 
     def read(self, now: float) -> Optional[str]:
         """Read once. Returns the arm's hardware fault (see the module docstring) or None; ``q`` and ``temps``
@@ -637,9 +660,12 @@ class ArmController:
                          for m, gi in zip(self.hw.motors, g)])
 
     def _send_gripper(self, now: float) -> None:
-        """The gripper's frame for its own setting (``GripperMotor.send``), if there is a gripper."""
+        """The gripper's frame for its own setting (``GripperMotor.send``), if there is a gripper. The time taken
+        just before is its answer's frame time (kept only if a frame went out)."""
         if self.gripper is not None:
-            self.gripper.send(now)
+            t = self.mono_ns()
+            if self.gripper.send(now):
+                self._g_sent_ns = t
 
     def _send_damp(self, with_gripper: bool = False):
         """The damp frame to every motor of the arm; ``with_gripper``: then the gripper's own frame (it does not

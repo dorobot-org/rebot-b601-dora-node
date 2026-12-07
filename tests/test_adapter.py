@@ -1305,3 +1305,65 @@ def test_adapter_read_ns_is_the_newest_and_never_decreases():
         reads.append(ad.read_ns)
         clock.sleep(PERIOD)
     assert reads == sorted(reads) and reads[0] is not None
+
+
+# ---------------------------------------------------------------- contract 1.2 with the gripper: its frame time
+
+def timed_gripper(enabled=True, opening=0.6):
+    """The adapter with the gripper on a TimedBus: every request and frame, motor 7's too, has its own send time."""
+    ns = ManualNs()
+    bus = TimedBus(ns, gripper_start=opening)
+    clock = FakeClock()
+    grip = GripperMotor(bus, G, HW.max_temperature_c, HW.stale_feedback_ticks, HW.tracking_breach_ticks,
+                        period=PERIOD)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep, gripper=grip, mono_ns=ns)
+    arm.start(enable=enabled)
+    ad = B601Adapter(arm, make_core(DESC), CHAIN, enabled, wall=clock)
+    ad.start_gripper()
+    return bus, arm, ad, clock
+
+
+def test_gripper_frame_time_is_the_send_time_of_its_frame_and_stamps_the_status():
+    bus, arm, ad, clock = timed_gripper()
+    hold = dict(bus.sends[-7:])  # enable: the joints' hold frames, then the gripper's
+    assert list(hold)[-1] == GRIPPER
+    js, status, read_ns = ad.tick(clock())
+    assert read_ns == hold["joint1"]  # the joint state: the oldest joint frame, as without a gripper
+    assert arm.gripper_read_ns == hold[GRIPPER] > read_ns
+    assert arm.gripper_read_uncertainty_ns == bus.polls[-1] - hold[GRIPPER]
+    # arm_status with a gripper: when end_effector.position was read (contract 1.2)
+    assert ad.read_ns == hold[GRIPPER] and ad.read_uncertainty_ns == arm.gripper_read_uncertainty_ns
+
+
+def test_read_only_gripper_stamp_is_the_send_time_of_its_read_request():
+    bus, arm, ad, clock = timed_gripper(enabled=False)
+    n = len(bus.requests)
+    ad.tick(clock())
+    asked = dict(bus.requests[n:])
+    assert list(asked) == list(HW.joints) + [GRIPPER]  # motor 7 is asked too, after the joints
+    assert arm.gripper_read_ns == asked[GRIPPER] == ad.read_ns
+    assert arm.gripper_read_uncertainty_ns == bus.polls[-1] - asked[GRIPPER]
+    assert bus.commands == []
+
+
+def test_stale_gripper_frame_keeps_its_time():
+    bus, arm, ad, clock = timed_gripper()
+    ad.tick(clock())
+    sent = [t for j, t in bus.sends if j == GRIPPER][-1]  # this cycle's gripper frame
+    clock.sleep(PERIOD)
+    ad.tick(clock())
+    assert arm.gripper_read_ns == sent
+    bus.freeze(GRIPPER)  # no fresh frame from motor 7 from here on
+    for _ in range(2):
+        clock.sleep(PERIOD)
+        ad.tick(clock())
+        assert arm.gripper_read_ns == sent == ad.read_ns
+
+
+def test_gripper_mode_none_sends_no_frame_and_keeps_no_send_time():
+    # the gripper sends nothing in mode "none" (read only): no frame, so no send time is taken for it
+    bus, arm, ad, clock = timed_gripper(enabled=False)
+    assert arm.gripper.mode == "none"
+    assert arm.gripper.send(clock()) is False
+    arm.gripper.hold(0.5)
+    assert arm.gripper.send(clock()) is True and bus.sends[-1][0] == GRIPPER

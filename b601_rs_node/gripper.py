@@ -2,12 +2,13 @@
 
 Opening is the contract's gripper position: 1 fully open, 0 closed (``GripperCfg`` maps it to motor rad).
 
-- ``measure()`` reads the bus state after the shared poll (``opening``, ``raw_opening``, ``temp_c``);
+- ``measure()`` reads the bus state after the shared poll (``opening``, ``raw_opening``, ``temp_c``, ``fresh``);
   ``read(now)`` judges it like the arm's ``ArmController.read``: ``"link_lost"`` (missing, or not fresh for
   ``stale_feedback_ticks`` measures in a row), ``"over_temperature:gripper"``, ``"tracking_error:gripper"``
   (command and measurement further apart than ``max_tracking_error`` for ``tracking_breach_ticks`` reads in a
   row, checked only while ``hold`` or ``move``), else ``None``.
-- ``hold``/``move``/``damp`` set what ``send`` sends (one MIT frame per call; mode ``"none"``: nothing).
+- ``hold``/``move``/``damp`` set what ``send`` sends (one MIT frame per call, returning True; mode ``"none"``: nothing,
+  False).
   ``hold`` commands the opening given (callers holding where the gripper is pass ``raw_opening``: a reading
   outside [0, 1], jaws past a calibrated end, is held where it is, not moved to the clipped value). ``move``
   ramps the command toward the target at ``max_speed`` per second of measured time since the last ``send`` (the
@@ -53,6 +54,7 @@ class GripperMotor:
         self.fault_detail: Optional[str] = None
         self._target = 0.0  # the move's target
         self._missing = True
+        self.fresh = False  # the last ``measure`` read a fresh frame (contract 1.2: its frame time, ArmController)
         self._stale = 0
         self._breach = 0
         self._t_send: Optional[float] = None
@@ -63,9 +65,11 @@ class GripperMotor:
         st = self.bus.state(GRIPPER)
         self._missing = st is None
         if st is None:
+            self.fresh = False
             self._stale += 1
             return False
         pos, _vel, t_mos, fresh = st
+        self.fresh = bool(fresh)
         self._stale = 0 if fresh else self._stale + 1
         self.raw_opening = self.cfg.to_opening(pos)
         self.opening = min(max(self.raw_opening, 0.0), 1.0)
@@ -126,17 +130,17 @@ class GripperMotor:
         self.mode = "damp"
 
     # ---------------------------------------------------------------- sending
-    def send(self, now: float) -> None:
-        """One MIT frame for the current setting (nothing in mode ``none``)."""
+    def send(self, now: float) -> bool:
+        """One MIT frame for the current setting (nothing in mode ``none``). True: a frame went out."""
         dt = self.period if self._t_send is None else min(max(now - self._t_send, 0.0),
                                                           MAX_DT_PERIODS * self.period)
         self._t_send = now
         cfg = self.cfg
         if self.mode == "none":
-            return
+            return False
         if self.mode == "damp":
             self.bus.send_mit(GRIPPER, cfg.to_motor(self.opening), 0.0, 0.0, cfg.kd, 0.0)
-            return
+            return True
         if self.mode == "move":
             step = cfg.max_speed * dt
             cmd = self._target if self.cmd is None else self.cmd
@@ -151,3 +155,4 @@ class GripperMotor:
         effort = cfg.default_effort if self.effort is None else self.effort
         kp = cfg.kp_min + (cfg.kp_max - cfg.kp_min) * effort
         self.bus.send_mit(GRIPPER, cfg.to_motor(self.cmd), 0.0, kp, cfg.kd, 0.0)
+        return True
