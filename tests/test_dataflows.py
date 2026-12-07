@@ -18,6 +18,12 @@ CORE = ("arm_gate", "planning_scene", "planner", "ik_solver", "trajectory_execut
 ARM_INPUTS = {"tick", "joint_setpoint", "stop", "estop", "release"}
 
 
+def arm_stream(port):
+    """How the core renders an app's input from the arm's ``port`` (since dora-moveit aaa8af1): a queue of 100, as
+    arm-exec/2 seq-checks these streams and dora's default queue of 10 would drop messages, read as gaps."""
+    return {"source": f"arm/{port}", "queue_size": 100}
+
+
 def load(name, tmp_path, set=None):
     """The preset ``name`` rendered in memory (nothing is written): node id -> node. ``set``: merged with the
     preset's own ``set``, as ``render.py --flow NAME --set K=V`` does."""
@@ -41,9 +47,9 @@ def test_the_five_presets():
 def test_arm_inputs_come_only_from_the_gate(name, tmp_path):
     arm = load(name, tmp_path)["arm"]
     inputs = arm["inputs"]
-    assert set(inputs) == ARM_INPUTS
+    assert set(inputs) == ARM_INPUTS | ({"end_effector"} if name == "b601_rs_fake" else set())
     assert inputs["tick"] == "dora/timer/millis/20"
-    for port in ARM_INPUTS - {"tick"}:
+    for port in set(inputs) - {"tick"}:
         assert inputs[port] == f"arm_gate/{port}"
     assert {"arm_joint_state", "arm_status"} <= set(arm["outputs"])
 
@@ -71,7 +77,7 @@ def test_gate_between_executor_and_arm(name, tmp_path):
     assert env(nodes["planner"])["PLANNER_TYPE"] == "simple"
     app = nodes["app"]
     assert app["args"] == str(REPO / "apps" / "joint_moves.py")
-    assert app["inputs"]["arm_joint_state"] == "arm/arm_joint_state"
+    assert app["inputs"]["arm_joint_state"] == arm_stream("arm_joint_state")
     assert app["inputs"]["gate_status"] == "arm_gate/gate_status"
     assert {"stop_request", "estop_request", "release_request"} <= set(app["outputs"])
     assert env(app)["APP_PROBE"] == "0"  # the probe is never on by default, and written: the shell's cannot turn it on
@@ -142,7 +148,8 @@ def test_read_only_flow_never_powers_the_motors(tmp_path, monkeypatch):
     assert arm["inputs"] == {"tick": "dora/timer/millis/20"}  # nothing can send it a setpoint
     printer = nodes["app"]
     assert printer["args"] == str(REPO / "apps" / "print_state.py")
-    assert printer["inputs"] == {"arm_joint_state": "arm/arm_joint_state", "arm_status": "arm/arm_status"}
+    assert printer["inputs"] == {"arm_joint_state": arm_stream("arm_joint_state"),
+                                 "arm_status": arm_stream("arm_status")}
     assert not printer.get("outputs")
 
 
@@ -150,6 +157,28 @@ def test_bus_and_enable_are_pinned():
     for name, adapter in load_package(REPO).adapters.items():
         if name != "b601_rs_sim":
             assert {"B601_BUS", "B601_ENABLE"} <= set(adapter.pinned) <= set(adapter.env), name
+
+
+def test_gripper_wired_only_on_the_fake_arm(tmp_path):
+    # the fake adapter declares end_effector: {kind: gripper}; the real, real-full and read flows (B601_GRIPPER=0)
+    # have no end_effector input; b601_rs_sim is dora-mujoco, not this node
+    assert load("b601_rs_fake", tmp_path)["arm"]["inputs"]["end_effector"] == "arm_gate/end_effector"
+    for name in REAL + ["b601_rs_read"]:
+        assert "end_effector" not in load(name, tmp_path)["arm"]["inputs"], name
+
+
+@pytest.mark.parametrize("name,value", [("b601_rs_fake", "1"), ("b601_rs_real", "0"), ("b601_rs_real_full", "0"),
+                                        ("b601_rs_read", "0")])
+def test_gripper_env_pinned(name, value, tmp_path, monkeypatch):
+    # written into the flow, so whatever the shell exports cannot turn the gripper on (or off)
+    monkeypatch.setenv("B601_GRIPPER", "0" if value == "1" else "1")
+    assert env(load(name, tmp_path)["arm"])["B601_GRIPPER"] == value
+
+
+def test_gripper_pinned_on_every_node_adapter():
+    for name, adapter in load_package(REPO).adapters.items():
+        if name != "b601_rs_sim":
+            assert "B601_GRIPPER" in adapter.pinned and "B601_GRIPPER" in adapter.env, name
 
 
 # What the trajectory executor of a real flow runs with, every variable the renderer writes, at today's values. A

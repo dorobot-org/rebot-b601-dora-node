@@ -1,22 +1,24 @@
 # rebot-b601-rs-dora-node
 
-The reBot **B601-RS** arm (six RobStride motors on CAN) as a [dora-moveit](https://github.com/dora-rs/dora-moveit)
-robot package: its arm description, a dora node that drives the real arm as an adapter of dora-moveit's arm
-controller contract 1.0, a MuJoCo model built from the vendor URDF, and the declarations (package manifest 1.1)
-from which dora-moveit's renderer builds the dataflows that run dora-moveit's own nodes against each of them.
-dora-moveit itself is not changed.
+The reBot **B601-RS** arm (six RobStride motors on CAN, and a seventh for the gripper) as a
+[dora-moveit](https://github.com/dora-rs/dora-moveit) robot package: its arm description, a dora node that drives the
+real arm as an adapter of dora-moveit's arm controller contract 1.2 (stamped outputs; the gripper as its end effector: on the fake arm
+now, on the real arm from bring-up [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm)), a MuJoCo model
+built from the vendor URDF, and the declarations (package manifest 1.2) from which dora-moveit's renderer builds the
+dataflows that run dora-moveit's own nodes against each of them. dora-moveit itself is not changed.
 
 | | |
 |---|---|
-| Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml) (manifest 1.1): needs `arm_description >=1.0,<2`, `port_types >=2.0,<3`, `arm_controller_contract >=1.0,<2`; declares the adapters, apps and flows below |
-| Arm description | [`arms/b601_rs.arm.yaml`](arms/b601_rs.arm.yaml), generated from the vendor URDF |
-| Hardware config | [`config/b601_rs.hw.yaml`](config/b601_rs.hw.yaml): CAN channel, motor IDs and models, MIT gains, joint directions, fault thresholds |
-| Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py): a setpoint-mode adapter behind dora-moveit's safety gate `arm_gate` |
+| Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml) (manifest 1.2): needs `arm_description >=1.0,<2`, `port_types >=2.3,<3`, `arm_controller_contract >=1.2,<2`, `package_manifest >=1.2,<2`; declares the adapters, apps and flows below |
+| Arm description | [`arms/b601_rs.arm.yaml`](arms/b601_rs.arm.yaml), generated from the vendor URDF; named poses `home` and `ready` (the start pose for relative moves, see [arm_api](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)) |
+| Hardware config | [`config/b601_rs.hw.yaml`](config/b601_rs.hw.yaml): CAN channel, motor IDs and models, MIT gains, joint directions, fault thresholds; the gripper (motor 7): its open and closed motor positions, gains and force bounds (`calibrated: false` until P9) |
+| Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py): a setpoint-mode adapter behind dora-moveit's safety gate `arm_gate`; with `B601_GRIPPER=1` it drives the gripper as the contract's end effector ([The gripper](#the-gripper)) |
 | Dataflows | rendered, not hand-written (see [Running](#running)): the manifest's flows `b601_rs_sim` (MuJoCo), `b601_rs_fake` (the node on an ideal fake arm), `b601_rs_read` (the real arm, read only), `b601_rs_real` and `b601_rs_real_full` (the real arm, small and full moves). [`docs/render-comparison.md`](docs/render-comparison.md): the rendered flows against the hand-written ones they replace |
-| Adapters | `b601_rs_real`, `b601_rs_fake`, `b601_rs_read`: [`nodes/b601_rs.py`](nodes/b601_rs.py) with the bus and power in the manifest; `b601_rs_sim`: dora-mujoco (`python -m dora_mujoco.main`) on `build/b601_rs.xml` |
+| Adapters | `b601_rs_real`, `b601_rs_fake`, `b601_rs_read`: [`nodes/b601_rs.py`](nodes/b601_rs.py) with the bus, power and gripper pinned in the manifest (`B601_GRIPPER`: `"1"` and `end_effector: {kind: gripper}` on `b601_rs_fake`; `"0"` on `b601_rs_real` and `b601_rs_read` until P9); `b601_rs_sim`: dora-mujoco (`python -m dora_mujoco.main`) on `build/b601_rs.xml`, no gripper |
+| Tools | [`tools/read_state.py`](tools/read_state.py) (the joints, and with `--gripper` motor 7, read with the motors off: P1, P9), [`tools/run_real.sh`](tools/run_real.sh) (the first Ctrl-C as one SIGINT to `dora run`, later ones ignored), [`tools/hold.py`](tools/hold.py) (P2) |
 | Apps | [`apps/joint_moves.py`](apps/joint_moves.py) (MoveGroup: home, three targets, home; `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`), [`apps/print_state.py`](apps/print_state.py) (read only) |
 
-**Status (2026-12-03).**
+**Status (2026-12-07).**
 
 - On the contract (this version, with dora-moveit 302acb1 and d484024): dora-moveit's L1 conformance checks pass on
   the fake arm started at `home`, on the fake arm started at the real arm's rest reading (joints 2 and 3 at -0.022, on
@@ -33,10 +35,46 @@ dora-moveit itself is not changed.
 - Core from git (2026-12-05, dora-moveit `8af0f50` installed by `pyproject.toml`, no checkout; see
   [Core version](#core-version)): without hardware the 230 tests pass, the conformance check reaches **L2** again,
   L1 at arrival 0.04 passes, and so does the fake arm from the hard stops. Not yet run on the real arm with this core.
+- Contract 1.2 stamps (2026-12-06, on the fake bus only; contract 1.2 is in dora-moveit since `15402df`, the pin is
+  `aaa8af1`, see below): the node reports `contract: "1.2"`. `arm_joint_state` carries `seq`, `stamp_mono_ns`
+  (the frame time of the oldest motor feedback frame that makes up the positions; a stale motor keeps its old
+  time), `stamp_uncertainty_ns` (that frame's), `source_instance` and `boot_id`. A motor answers each request (an
+  MIT command; with the motors off, the read's disable) with one status frame, and a fresh frame is taken as the
+  answer to the motor's latest request: its frame time is the `CLOCK_MONOTONIC` ns just before that request went out
+  (the position is measured at or after it, so the stamp is never later than the reading), and its uncertainty runs
+  from there to the end of the poll that received it (about one control period with the motors on). This holds
+  while a motor answers before its next request (20 ms); a later answer would be stamped up to one period late. The
+  status frames are counted and the positions read in one step (count, read, count again until nothing new came
+  in), so a motor counted fresh is read from its newest frame. `arm_status` carries the same group stamped with the
+  newest such read time and its uncertainty (with the gripper: motor 7's frame time, taken the same way: when
+  `end_effector.position` was read), and `stop.stamp_mono_ns` at the first report of each stop id and state.
+  Stamps are taken only for a message that is sent. Until every motor has answered once, no joint state is
+  published and a status is stamped with the node's start time. Not run on the real arm.
 - Core 1.1 (2026-12-06, dora-moveit `20c51e6`: arm controller contract 1.1, arm_api 1.0): the node keeps contract
   1.1 without a gripper and reports `contract: "1.1"` (one test pinned "1.0"); without hardware the 230 tests pass,
   the conformance check reaches **L2** and L1 at arrival 0.04 passes. Neither the fake arm from the hard stops nor the
   real arm has run on this core.
+- arm_api (2026-12-06, the same core): the named pose `ready` (the start pose for relative moves; at `home` joints 2
+  and 3 are on their lower limits), with the 231 tests and the conformance check at **L2** (its reach now includes
+  `ready`); dora-moveit's `builtin:arm_command` drives the fake arm and MuJoCo through arm_api, directly and through
+  moveit-arm-dora-node 0.2.0 ([arm_api](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). Not yet on the
+  real arm.
+- The gripper (2026-12-07, the same core; manifest 1.2, contract 1.1 with an end effector): with `B601_GRIPPER=1`
+  the node drives motor 7 as the contract's gripper ([The gripper](#the-gripper)); the fake adapter declares it.
+  Without hardware the 417 tests pass, L1 with `--end-effector gripper` passes on the fake arm (E1-E4, also with an
+  object in the gripper's way), the conformance check reaches **L2** with E1-E4 PASS, and the command flow with a
+  workspace box drives the fake arm and its gripper through arm_api and moveit-arm-dora-node 0.2.0 (one step of the
+  demo did not give the expected result: [results](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). On the
+  real arm the gripper stays off (`B601_GRIPPER: "0"` pinned) until bring-up
+  [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm).
+- Contract 1.2 with the gripper (2026-12-07, dora-moveit `aaa8af1`, the pin; the gripper and ready-pose work merged
+  with the contract 1.2 stamps): with the gripper, `arm_status` is stamped with motor 7's frame time (when
+  `end_effector.position` was read), `arm_joint_state` with the joints'. Without hardware the 438 tests pass,
+  `dora-moveit-check check --level 2` reaches **L2** (L1 on the fake arm with E1-E4 and `A9.source_stamps` PASS, L2
+  6/6 in MuJoCo; [Conformance check](#conformance-check-l0-l2-manifest-11)), and `dora-moveit-check arm-exec`
+  (arm-exec/2 through `builtin:arm_command` on the fake arm and its gripper, synthetic TTLs) passes 14/14: `plan_only`
+  and `move_measured` on `ready`, the gripper's close measured from a stamped `arm_status`. The real arm has run none
+  of this: the stamps, arm-exec/2 and the gripper (P9-P12) each wait for a powered step.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -71,11 +109,11 @@ env | grep -E '^(APP_|B601_|ARM_|EXEC_|ARRIVAL|SETPOINT|START_LIMIT|ROBOT_|IK_SO
 dora passes the shell's environment on to every node, so a variable left over from an earlier run (for example
 `B601_FAKE_START`, or `B601_GRAVITY=0` in a fake flow) would change what the next flow does. Set such a variable
 only on the command line of the one run that needs it. The rendered flows write every variable the manifest and
-dora-moveit declare (`B601_BUS`, `B601_ENABLE`, `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`, the executor's
-tolerances and scales, ...) into the node's env, and those win over the shell's: change them with `--set` when
-rendering, not by exporting them. The real and read flows also write `B601_HW_CONFIG` (`config/b601_rs.hw.yaml`)
-and `B601_GRAVITY` (`"1"`), the node's own defaults, so the shell cannot change the hardware config or turn the
-gravity feedforward off on the real arm.
+dora-moveit declare (`B601_BUS`, `B601_ENABLE`, `B601_GRIPPER`, `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`,
+the executor's tolerances and scales, ...) into the node's env, and those win over the shell's: change them with
+`--set` when rendering, not by exporting them. The real and read flows also write `B601_HW_CONFIG`
+(`config/b601_rs.hw.yaml`) and `B601_GRAVITY` (`"1"`), the node's own defaults, so the shell cannot change the
+hardware config or turn the gravity feedforward off on the real arm.
 
 `tools/urdf_to_description.py` regenerates the arm description (`tests/test_description.py` fails when the
 committed one is out of date). Joint limits are the URDF's intersected with the vendor's software limits; the
@@ -85,14 +123,20 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 
 `pyproject.toml` installs dora-moveit (a dependency of the node) and dora-mujoco (the `dev` extra: the simulation
 flow, L1 in simulation and L2) from [dora-rs/dora-moveit](https://github.com/dora-rs/dora-moveit) at commit
-`20c51e68f89b29a6400ee54535d83215085813ad`. That commit has everything this package uses: arm controller contract 1.1 (this
-node declares no gripper, so it reports `contract: "1.1"` and no `end_effector`), package
-manifest 1.1 and its renderer (`dora-moveit-render`), the conformance checks (`dora-moveit-check`), and the L1
-runner (`python -m dora_moveit.conformance.arm_l1.run`) with `--confirm-each`, its graceful stop of the adapter on
-Ctrl-C, SIGTERM or SIGHUP, and exactly one SIGINT to `dora run` even when the runner itself is killed (see
-[Residual risks](#residual-risks-and-operating-notes)). To move to a newer core, change the commit in both lines of
-`pyproject.toml` and in this section, run `pip install -e ".[dev]"` again, and re-run the tests and the fake-arm
-checks before any real-arm step.
+`aaa8af1042008908ca342a4d3daf069e1e9f50fd` (master after PR #22, contract 1.2, and PR #23, arm-exec/2). That commit has
+everything this package uses: arm controller contract 1.2 with its source stamps (`SourceStamper`; the node reports
+`contract: "1.2"`) and contract 1.1's end effector (`GripperCore`; `end_effector` in `arm_status` only with
+`B601_GRIPPER=1`), port types 2.3, package manifest 1.2 and its renderer (`dora-moveit-render`; an app reads the arm's
+streams with a queue of 100), arm_api 1.0 (the `builtin:arm_command` app and the `dora-moveit-arm` CLI) and arm-exec/2
+(`builtin:arm_command` in managed mode), the conformance checks (`dora-moveit-check`, with `A9.source_stamps` and
+`dora-moveit-check arm-exec`), and the L1 runner (`python -m dora_moveit.conformance.arm_l1.run`) with
+`--end-effector gripper`, `--confirm-each`, its graceful stop of the adapter on Ctrl-C, SIGTERM or SIGHUP, and exactly
+one SIGINT to `dora run` even when the runner itself is killed (see
+[Residual risks](#residual-risks-and-operating-notes)). `dora-moveit-check` runs L1 (on the fake adapter only) with a
+lossless probe; the runner's own `--lossless-probe` is off by default and refused together with `--confirm-each`: a
+stalled probe could then hold the adapter's `send_output`, so it is never used on the real arm. To move to a newer
+core, change the commit in both lines of `pyproject.toml` and in this section, run `pip install -e ".[dev]"` again,
+and re-run the tests and the fake-arm checks before any real-arm step.
 
 To try a dora-moveit checkout instead, install it over the pinned one
 (`pip install -e <checkout>/dora_moveit -e <checkout>/dora-mujoco`). Each `render.json` and each `dora-moveit-check`
@@ -141,6 +185,107 @@ Wiring of every flow: `trajectory_executor/setpoint_out -> arm_gate -> arm/joint
 estop and release requests through the same gate; the arm's `arm_joint_state` and `arm_status` feed the gate, the
 executor, the planning scene, the IK solver and the app. Nothing reaches the arm except through `arm_gate`.
 
+### Commanding the arm through arm_api (fake arm and MuJoCo)
+
+dora-moveit's `builtin:arm_command` app serves the arm command interface, arm_api 1.0 (dora-moveit's
+`docs/ARM_API.md`), on two loopback UDP ports: the app port for programs (the `dora-moveit-arm` CLI, or
+moveit-arm-dora-node, the SPEC node an Octos bridge talks to) and the operator port for the people at the robot (the
+only port that can release an emergency stop). The app is not part of this package, so it is added when rendering;
+a flow preset of this manifest can name only this package's apps:
+
+```bash
+# the fake arm with its gripper and a stand-in workspace box (below); for MuJoCo (no gripper): --adapter b601_rs_sim
+# --name b601_rs_command_sim, and MUJOCO_HEADLESS=1 on dora run
+dora-moveit-render --package . --package builtin:arm_command --workspace build/ws \
+    --adapter b601_rs_fake --app arm_command --name b601_rs_command_fake \
+    --set ARM_API_OPERATOR_PORT=19988 --set ARM_API_APP_PORT=19989 \
+    --set ARM_COMMAND_WORKSPACE=0.15,-0.35,0.20,0.55,0.35,0.60
+dora run build/ws/flows/b601_rs_command_fake/b601_rs_command_fake.gen.yml
+#   (B601_FAKE_GRIPPER_OBJECT=0.4 dora run ...: an object in the fake gripper's way at opening 0.4)
+# in another shell of the same venv
+dora-moveit-arm --port 19989 capabilities                        # end_effector {"kind": "gripper"}, limits.workspace
+dora-moveit-arm --port 19989 move_named ready --wait 30
+dora-moveit-arm --port 19989 move_relative 0 0.05 0 --wait 30    # DX DY DZ (m), base frame: 5 cm left
+dora-moveit-arm --port 19989 gripper_close --wait 10             # result reached, or blocked on an object
+dora-moveit-arm --port 19989 gripper_open --wait 10
+dora-moveit-arm --port 19989 gripper 0.5 --effort 0.3 --wait 10  # opening 0..1 (1 open); effort 0..1
+dora-moveit-arm --port 19989 estop --reason test
+dora-moveit-arm --port 19988 release                             # the operator port only
+dora-moveit-arm --port 19989 move_named home --wait 30
+```
+
+The fake and MuJoCo flows use ports 19988 and 19989, so a program aimed at arm_api's default ports (9988 and 9989)
+never reaches a simulated arm by mistake, nor a program meant for a simulated arm the real one.
+
+**Start relative moves at `ready`, not at `home`.** At `home` (all joints 0: the arm folded, the tool level and
+pointing forward, about 0.30 m forward and 0.22 m up in the base frame) joints 2 and 3 sit on their lower limits, so
+a move down or back has no solution (`ik_limits`). `ready` (joints 0, 0.52, 0.36, 0.16, 0, 0: `home` moved 4 cm
+forward and 8 cm up, the tool still level) has room for 5 cm in every direction; from it 10 cm left, right, up and
+forward plan too, 10 cm down or back do not. arm_api refuses a single relative move longer than 0.10 m
+(`step_too_long`). Base frame: +x forward, +y left, +z up. Each relative move starts from the measured pose, so a
+long series drifts by a millimetre or two; `move_named ready` starts again from the pose itself.
+`tests/test_description.py` checks `ready` with dora-moveit's IK: 5 cm in each of the six directions, the tool
+orientation kept within 0.5°, no joint changing by more than 0.4 rad.
+
+**The workspace box.** `ARM_COMMAND_WORKSPACE=xmin,ymin,zmin,xmax,ymax,zmax` (metres, base frame) is arm_api's box
+for the tool point: every planned path is checked against it before anything is sent, and a path that leaves it
+ends the motion `ABORTED` with reason `workspace`, the arm not moved (`capabilities` shows it as
+`limits.workspace`; empty: no box). The box above is a stand-in for the fake arm: its floor, 0.20 m, sits just below
+`home`'s tool height (0.218 m), so `home` and `ready` (0.298 m) are inside (tool heights by the description's
+forward kinematics). It is not the real arm's: that one's
+floor is measured on the arm in [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm). A path is
+planned before it is checked, so a move the IK cannot reach is refused for that first (`ik_limits`), whatever the
+box says.
+
+**The gripper through arm_api** (flows with a gripper: here `b601_rs_fake`). `gripper_open`, `gripper_close` and
+`gripper POSITION [--effort E]` (the opening, 1 fully open, 0 closed; the effort 0..1, none: the node's default) go
+through `arm_gate` to the node's `end_effector` input ([The gripper](#the-gripper)). A gripper motion ends
+`SUCCEEDED` with `result` `reached` (within 0.02 of the target) or `blocked` (stopped on something short of it; the
+node then holds it with a small squeeze); `ABORTED` with `failed` (the gripper failed, e.g. a fault) or
+`refused:<reason>` (the node refused the command).
+`stop` and `estop` end the gripper's motion too (`CANCELED`), and the gripper holds where it is, it never opens.
+The arm and the gripper are separate resources: a gripper command while the arm moves is taken, a second gripper
+command while one runs is refused `busy`, and during an estop every motion and gripper command is refused
+`estop_active`. Without a gripper (MuJoCo) every gripper command is refused `no_end_effector`.
+
+Results (2026-12-06, dora-moveit `20c51e6`, no hardware): on the fake arm and in MuJoCo, `home`, `ready`, then
+5 cm out and back in each of the six directions and `home` again all ended `SUCCEEDED`, each move within 0.5 mm of
+its target, the largest joint change 0.35 rad. Through moveit-arm-dora-node 0.2.0's SPEC verbs on the fake arm:
+`home`, `ready`, 5 cm left, 10 cm right, 5 cm left, 5 cm up, 10 cm down, 5 cm up, a `dry_run` that does not move,
+a 20 cm move refused (`step_too_long`), the gripper refused (`no_end_effector`: the fake adapter then declared no
+gripper), `motion.stop` mid-move (the move ends canceled), `robot.estop` (the next move is refused) and the release
+on the operator port.
+
+Results with the gripper and the box (2026-12-07, dora-moveit `20c51e6`, this package at `51c3617` (node code), no
+hardware; the fake command flow above with `B601_FAKE_GRIPPER_OBJECT=0.4`, render id `8c0301b87774737f`; one
+`dora run`, 30 of 31 steps as expected, one of them an extra step):
+
+| Step | Result |
+|---|---|
+| `capabilities` | `end_effector {"kind": "gripper"}`, resources `arm`, `gripper`; `limits.workspace` the box; ports 19988 / 19989 |
+| `move_named ready`; `move_relative` 5 cm out and back along +x, -x, +y, -y, +z, -z | all 13 `SUCCEEDED`; each relative move within 0.37 mm of its target, the largest joint change 0.347 rad |
+| `gripper_open`, `gripper_close`, `gripper_open` (object at 0.4) | `reached` (1.0); `blocked` at 0.400 (target 0); `reached` (1.0): the open after `blocked` lets go |
+| `move_relative 0 0 -0.10` from `ready` | **not as expected**: `ABORTED` `ik_limits` (not executed), not `workspace`; the arm did not move (0.000000 rad). Why: see below the table |
+| `move_joints 0 0 0 -0.3 0 0` from `ready` (an extra step: a joint move whose path leaves the box, see below) | `ABORTED` `workspace` (not executed); the arm did not move (0.000000 rad) |
+| `stop` 0.4 s into `move_named home` | `CANCELED` (`user`); the arm then still, 0.375 rad short of `home` |
+| `estop`; `move_named ready`; `release` on 19989; `release` on 19988 | gate latched; the move refused `estop_active`, the arm not moved; `not_allowed` (operator port only), still latched; `ok`, unlatched |
+| `move_named home`, at once `move_named ready` | the second refused `busy` (the first's motion active); the first `SUCCEEDED` |
+| moveit-arm-dora-node 0.2.0's runtime (as its `tests/test_sim_smoke.py`), `gripper.close`, `gripper.open` | both `ok`: `SUCCEEDED`, `blocked` and `reached` |
+| the same runtime, no heartbeats during `move_to_named ready` (deadman 300 ms) | the move ends stopped: `motion canceled: heartbeat_timeout` (`CANCELED`), answered 0.45 s after the request |
+| one SIGINT to `dora run` | exit 0; the node's last line `[b601_rs] motors disabled` |
+
+Computed offline, not in the run's logs (dora-moveit's `ForwardKinematics` and `DLSIKSolver` on
+`arms/b601_rs.arm.yaml`, as `tests/test_description.py` uses them): straight down from `ready` the IK solves 8 cm
+(joint 3 then at 0.026 rad, its lower limit 0) but not 9 or 10 cm (`ik_limits`), so `move_relative 0 0 -0.10` ends
+`ik_limits` before the box is checked; at joints `0 0 0 -0.3 0 0` the tool point is at z 0.132 m, below the stand-in
+box's floor (0.20 m), so that joint move's path leaves the box.
+
+Not yet: a command flow on the real arm. It waits for bring-up
+[P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm): the gripper calibrated (on the fake arm it is
+driven, on the real arm it stays off, `B601_GRIPPER: "0"` pinned, until then), a workspace box whose floor is
+measured on the arm (the gripper tip on the table by hand, the tool height read with the motors off, plus 3 cm), and
+a check on the arm that `ready` is clear of the table and the mount.
+
 ## The node
 
 `b601_rs_node` talks to the motors through [motorbridge](https://github.com/tianrking/motorbridge) (socketcan),
@@ -154,15 +299,19 @@ Ports (dora-moveit `docs/ARM_CONTROLLER_CONTRACT.md`, setpoint mode):
 |---|---|---|
 | in | `tick` | the control cycle: 20 ms in the dataflows (L1 ticks every 10 ms; the node still runs one cycle per 20 ms, `control_hz` 50) |
 | in | `joint_setpoint`, `stop`, `estop`, `release` | contract messages from `arm_gate` |
+| in | `end_effector` | a gripper command from `arm_gate` (contract 1.1): `{"id": str, "position": 0..1 (1 open, 0 closed), "effort": 0..1 or null}`; only with `B601_GRIPPER=1`, otherwise ignored (one message). [The gripper](#the-gripper) |
 | out | `arm_joint_state` | every control cycle: the measured positions by chain (`main`) and joint name; `velocity` is `null` (a RobStride motor's reported velocity is wrong in scale and sign) |
-| out | `arm_status` | at once when it changes, otherwise every 0.1 s: `enabled`, `estop`, `stop`, `release`, `fault` |
+| out | `arm_status` | at once when it changes, otherwise every 0.1 s: `enabled`, `estop`, `stop`, `release`, `fault`; with the gripper also `end_effector`: `{"kind": "gripper", "position", "target", "id", "state": idle / moving / reached / blocked / failed, "fault"}` (a change of the measured `position` alone is sent with the next 0.1 s status, not at once) |
 
 What it does:
 
 - **Read only unless told.** The motors are powered only with `B601_ENABLE=1`. Without it the node reads and
   reports (`enabled: false`) and sends nothing to the motors.
 - **Starts where the arm is.** It reads every joint before enabling (any joint missing: it does not enable), then
-  holds that position. It never zeroes, homes or moves the arm on its own; it moves only toward setpoints.
+  holds that position. It never zeroes, homes or moves the arm on its own; it moves only toward setpoints. With
+  the gripper, motor 7 too: it is held at its reading, even one outside 0..1 (jaws past a calibrated end), and
+  moves only toward gripper commands. On the real bus a reading more than 0.15 outside 0..1 refuses the enable (no
+  motor on): the config's `open_pos` / `closed_pos` no longer match the gripper, recalibrate in P9.
 - **Follows setpoints within the description.** Each cycle the command moves toward the latest setpoint no faster
   than the description's joint velocity (1.0 rad/s joints 1-3, 1.5 rad/s joints 4-6) and with at most its
   acceleration (none in the description: full speed in 0.5 s), over the measured time since the last cycle. A
@@ -239,7 +388,9 @@ What it does:
   error): motors not disabled, left on the last frame that reached them — support the arm and cut the 48 V once it
   rests`. The other last lines: `[b601_rs] read only: the motors were never enabled`, and `[b601_rs] WARNING: the
   disable did not reach the motors: they may still be enabled (cut the 48 V)` (the arm was still, but the
-  disable failed). The exit lines cannot raise (a broken pipe after `dora run` died drops them).
+  disable failed). The exit lines cannot raise (a broken pipe after `dora run` died drops them). With the gripper,
+  motor 7 holds where it is through all of this and is disabled with the arm, only at rest, and the left-damping
+  lines say `joints left damping (kp 0), gripper holding` (or `gripper damping`): see [The gripper](#the-gripper).
 
 Environment of the node:
 
@@ -250,8 +401,68 @@ Environment of the node:
 | `B601_FAKE_START` | fake arm only (ignored with a warning otherwise): its start pose, 6 comma-separated angles in rad (default: `home`, all zeros), e.g. `0,-0.022,-0.022,0,0,0` |
 | `B601_HW_CONFIG` | hardware config (default `config/b601_rs.hw.yaml`; the real and read flows write the default) |
 | `B601_GRAVITY` | `"0"`: no gravity feedforward (the real and read flows write `"1"`, the default) |
+| `B601_GRIPPER` | `"1"`: drive the gripper (motor 7, the hardware config's `gripper` section); on the real bus only once the config says `calibrated: true` (P9), else the node refuses to start, and only with motor 7 reading within 0.15 of 0..1 at the enable, else no motor is enabled; anything else: no gripper (default). Pinned by every flow: `"1"` on the fake arm, `"0"` on the real and read flows |
+| `B601_FAKE_GRIPPER_OBJECT` | fake gripper only (ignored with a warning otherwise): an opening in (0, 1) where an object stops the gripper closing, e.g. `0.4` (default: none; the fake gripper starts fully open). Not written by any flow: set it on the `dora run` line |
 | `ROBOT_DESCRIPTION` | arm description (default `arms/b601_rs.arm.yaml`) |
-| `ARM_TRUTH_LOG` | optional: the measured positions of every cycle, for dora-moveit's L1 checks |
+| `ARM_TRUTH_LOG` | optional: the measured positions of every cycle (with the gripper its opening too), for dora-moveit's L1 checks |
+
+## The gripper
+
+Motor 7 (a RobStride RS00, CAN ID 0x07) closes the gripper. With `B601_GRIPPER=1` the node drives it as the
+contract's end effector (arm controller contract 1.1, `kind: gripper`): it reads it with the joints, holds it from
+enable on, takes commands on `end_effector` and reports it in `arm_status.end_effector`. dora-moveit's `GripperCore`
+decides (it refuses a malformed command, one out of range or one sent while the estop is latched:
+`end_effector_refused:<reason>`); the node carries it out on the motor. **Fake arm only for now**: the real and
+read flows pin `B601_GRIPPER: "0"` until bring-up [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm)
+calibrates it, and the node refuses `B601_GRIPPER=1` on the real bus while the config says `calibrated: false`.
+Once it is calibrated, the node still refuses to enable on the real bus when motor 7 reads more than 0.15 outside
+0..1 (`GRIPPER_START_TOL`): the calibration does not match the gripper, and a hold at the reported (clipped)
+opening would move the jaws there in one frame. No motor is enabled, and the error gives the reading and the config's ends and says to
+recalibrate in P9 (`tools/read_state.py --gripper`, motors off). The fake bus has no such check.
+
+- **Opening 0..1.** `position` is the opening, 1 fully open, 0 closed, mapped linearly onto the motor between the
+  config's `open_pos` and `closed_pos` (motor rad; `0.785` and `0.0` from Seeed's plugin, unverified until P9).
+  `arm_status.end_effector.position` is the measured opening, `target` the command's, `state` `idle`, `moving`,
+  `reached` (within 0.02 of the target), `blocked` (the opening moved less than 0.005 for 0.3 s short of the target:
+  something is in the way) or `failed` (ended by a stop, an estop, a fault or a refusal; `fault` says why).
+- **Effort 0..1** (`null`: `default_effort`, 0.5) sets the stiffness: kp from `kp_min` 3 at effort 0 to `kp_max` 12
+  at effort 1 (kd 0.2). The command moves toward the target at most 1.0 opening per second (`max_speed`; a full close
+  takes about 1 s) and never leads the measured opening by more than 0.2 (`max_lead`).
+- **Force bounds** (motor torque, from kp x opening x the 0.785 rad stroke): while closing on an object the force
+  is bounded by kp x `max_lead`: 1.9 Nm at effort 1, 1.2 Nm at the default effort (Seeed's plugin caps 3.5 Nm).
+  After `blocked` the node holds a small squeeze, 0.05 (`squeeze`) past the measured contact toward the target and
+  never past the target: 0.29 Nm at the default effort, 0.47 Nm at effort 1 (the plugin's hold cap is 1.0 Nm).
+- **A new command after `blocked`** (for example `gripper_open` to let go) starts from the measured opening, not
+  from the squeezed command, so the gripper opens at once. A command refused while the gripper is not moving (a
+  malformed one, or any one during an estop) keeps the hold it had: what it holds is not let go.
+- **`stop` and `estop` hold, never open.** A stop or an estop (and the end of the `joint_setpoint` or `estop`
+  source) ends a gripper motion `failed` and the gripper holds where it is measured then; a gripper command never
+  clears a stop or an estop. A hold is fixed (at the target after `reached`, at the squeeze after `blocked`, at the
+  measured opening after a stop, an estop or an arm fault): it resists an outside push. **Jaws pushed by hand more
+  than 0.3 away from their hold (`max_tracking_error`; for example pried open) for about 0.5 s (25 reads) are a
+  fault, `tracking_error:gripper`, and by rule 2 below the whole arm damps** (keep this in mind at the arm in P9:
+  open the jaws with a command, not by hand, while the motors are on).
+
+The fault and exit rules:
+
+1. **A fault of joints 1-6** (`link_lost`, `over_temperature:<joint>`, `tracking_error:<joint>`): the arm damps and
+   sinks as without a gripper; the gripper keeps holding its position (it does not open), and its motion ends
+   `failed` (`estop`).
+2. **A fault of the gripper itself** (`link_lost`, `over_temperature:gripper` above 70 C, `tracking_error:gripper`):
+   the whole arm latches an estop with that reason and damps, and the gripper damps too (kp 0), **so what it holds
+   can fall**. The node's fault line names the gripper (`... fault=over_temperature:gripper ... gripper_temp_c=...`).
+   A gripper `link_lost` shows as `fault=link_lost`, like the arm's: the detail at the end of the fault line says
+   whose, `(no feedback from gripper)` or `(no fresh feedback from gripper for 5 reads)` for the gripper, the
+   joints' names for the arm (both, joined by `;`, when both were lost in one read). Only `release` clears it; a
+   release while the gripper's fault is still read latches again at once.
+3. **After `blocked` the holding force is lowered** to the squeeze above, so the stall current stays low and the
+   motor does not heat toward the 70 C fault.
+4. **At exit the gripper is disabled only after the arm is at rest**, with the joints: a held object is let go at the
+   rest pose. **Take the object out of the gripper before stopping the flow.** If the exit cannot bring the arm to
+   rest, the gripper is left enabled, holding (damping after its own fault; see [Known limits](#known-limits)).
+
+`B601_FAKE_GRIPPER_OBJECT=<opening>` puts an object in the fake gripper's way: a close stops there and ends
+`blocked`, an open is not hindered. The fake gripper starts fully open.
 
 ## L1 conformance
 
@@ -267,12 +478,20 @@ $L1 --adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.ya
 # fake arm starting at the real arm's rest reading, on the hard stops
 $L1 --adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.yaml --work build/l1-fake-hardstop \
     --env B601_BUS=fake --env B601_ENABLE=1 --env B601_FAKE_START=0,-0.022,-0.022,0,0,0
+# fake arm with its gripper: also the end-effector checks E1-E4
+$L1 --adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.yaml --work build/l1-fake-gripper \
+    --env B601_BUS=fake --env B601_ENABLE=1 --env B601_GRIPPER=1 --end-effector gripper
+# the same with an object in the gripper's way at opening 0.4 (E1's close then ends blocked)
+$L1 --adapter nodes/b601_rs.py --mode setpoint --description arms/b601_rs.arm.yaml --work build/l1-fake-object \
+    --env B601_BUS=fake --env B601_ENABLE=1 --env B601_GRIPPER=1 --env B601_FAKE_GRIPPER_OBJECT=0.4 \
+    --end-effector gripper
 # simulation (dora-mujoco in contract mode on build/b601_rs.xml): checks the description and the model
 MUJOCO_HEADLESS=1 $L1 --adapter "python -m dora_mujoco.main" --mode setpoint --description arms/b601_rs.arm.yaml \
     --work build/l1-sim --env MODEL_NAME=$PWD/build/b601_rs.xml --env SIM_INITIAL_POSE=home
 ```
 
-Each takes about a minute (eight `dora run`s, one per scenario). The runner prints one line per check and
+Each takes about a minute (eight `dora run`s, one per scenario; twelve with `--end-effector gripper`, whose four
+gripper scenarios `ee_move`, `ee_estop`, `ee_bad`, `ee_stop` feed E1-E4). The runner prints one line per check and
 `level: L1 PASS|FAIL`; the report is `<work>/report.json`, and each scenario's dora output (the node's lines
 included) is in `<work>/<scenario>/dora.log`, not on the terminal.
 
@@ -295,13 +514,23 @@ History: with dora-moveit 7cb5778 the same three runs gave fake PASS, simulation
 FAIL on `A7.limits_refused` alone (that A7 counted the rest reading below the limit as a violation), and the fake
 dataflow from the hard stops reached 0/5 (`waypoint_out_of_limits`). dora-moveit fixed both (9142b93, 0395f3e).
 
+With the gripper (2026-12-07, dora-moveit `20c51e6`, no hardware; the node code committed as `943f3f9`, the
+runner's report records no commit):
+
+| Run | Level | Notes |
+|---|---|---|
+| fake arm with its gripper (`--end-effector gripper`) | **L1 PASS** | every A check as above; E1 open `reached` at +0.02 s, close `reached` at +1.00 s (truth 0.020, target 0); E2 the close ended `failed` (`estop`), never opened after it (0.880 then, highest after 0.860), a command during the estop refused `estop_latched`; E3 five malformed commands refused (e.g. `out_of_range`, `not_finite`), the gripper did not move; E4 the close ended `failed` (`stopped`), never opened after it |
+| the same, object at 0.4 | **L1 PASS** | as above, but E1's close `blocked` at +0.94 s at 0.400 |
+| fake arm without `B601_GRIPPER` | **L1 PASS** | as before; E1-E4 SKIP (no end effector declared) |
+
 ### Conformance check, L0-L2 (manifest 1.1)
 
 dora-moveit's `dora-moveit-check check` (its `docs/CONFORMANCE.md`) checks the package as declared in the manifest:
 L0 static (manifest, description, adapters, apps, every flow rendered and its safety wiring, ports, the pinned
-`B601_BUS` / `B601_ENABLE` written into every flow), L1 as above on the manifest's `kind: fake` adapter
-(`b601_rs_fake`: `B601_BUS=fake`), L2 end to end in MuJoCo on the `kind: sim` adapter (`b601_rs_sim`) with
-dora-moveit's own L2 app. It runs neither real flow. Needs `build/b601_rs.xml` (Setup).
+`B601_BUS` / `B601_ENABLE` / `B601_GRIPPER` written into every flow), L1 as above on the manifest's `kind: fake`
+adapter (`b601_rs_fake`: `B601_BUS=fake`; it declares the gripper, so E1-E4 run too), L2 end to end in MuJoCo on
+the `kind: sim` adapter (`b601_rs_sim`) with dora-moveit's own L2 app. It runs neither real flow. Needs
+`build/b601_rs.xml` (Setup).
 
 ```bash
 CHECK="dora-moveit-check check --package . --arm b601_rs --workspace build/ws"
@@ -332,6 +561,25 @@ hardware. Defaults, `--level 2`: **L2**, every L0, L1 and L2 check as in the fir
 `E1`-`E4` SKIP (the node declares no end effector); L2 stop confirmed in 0.04 s, then 0.0001 rad; dataflow exit 0,
 15 s. `--set arrival_tolerance=0.04`, `--level 1`: **L1 PASS (overridden: arrival_tolerance=0.04)**. The fake arm
 from the hard stops was not re-run on this core.
+
+Re-run 2026-12-07 with manifest 1.2 (dora-moveit `20c51e6`, no hardware; run on the manifest 1.2 change before its
+commit `51c3617`, so the report records the parent `58add04`), defaults, `--level 2`: **L2**. L0 all nine PASS
+(manifest 1.2; four adapters; 18 pinned variables written in the five flows; `static.core_untouched` PASS). L1 on
+`b601_rs_fake`, now with its gripper: **L1 PASS**, every A check as in the first row and E1-E4 PASS (E1's close
+`reached` at +1.02 s). L2 on `b601_rs_sim`: all six PASS (stop confirmed in 0.04 s, then 0.0001 rad; dataflow exit
+0, 19 s).
+
+Re-run 2026-12-07 with contract 1.2 and the gripper (dora-moveit installed from git at `aaa8af1`,
+`core_commit_source: direct_url`; node code `4882c23`, run on the pin change before its commit), dora 1.1.0, no
+hardware, every command inside a network namespace with loopback only, `B601_BUS=fake`. Defaults, `--level 2`:
+**L2**. L0 all nine PASS (manifest 1.2, requires contract >=1.2 and port types >=2.3 satisfied; 18 pinned variables
+written in the five flows; `static.core_untouched` PASS). L1 on `b601_rs_fake` with its gripper: **L1 PASS**, every A
+check as in the first row, E1-E4 PASS (E1's close `reached` at +1.02 s) and `A9.source_stamps` PASS (12 scenarios:
+1227 `arm_joint_state` and 254 `arm_status` stamped, `seq` +1, stamps never backwards, one source instance, this
+host's boot id). L2 on `b601_rs_sim`: all six PASS (reach includes `ready`, largest error 0.0000 rad; stop confirmed in
+0.04 s, then 0.0000 rad; dataflow exit 0). `dora-moveit-check arm-exec --port 19990 --operator-port 19988
+--health-ttl-ns 1000000000 --lease-ttl-ns 2000000000` (adapter `b601_rs_fake`): 14/14 PASS, `dora run` ended by one
+interrupt, exit 0, no traceback.
 
 Render ids depend on the absolute paths and the interpreter of the machine that renders, so they identify these
 runs, not a flow in general (`render.json` next to each `.gen.yml`).
@@ -395,11 +643,12 @@ runs, not a flow in general (`render.json` next to each `.gen.yml`).
 - **Clean shell.** dora passes the shell's environment to every node (see Setup): a variable left in the shell
   that a flow does not write changes what it does (the check pattern covers every variable this package and
   dora-moveit's nodes in these flows read, other than dora's own). Run the check command of Setup before every
-  real-arm step. The rendered flows write the ones the manifest and dora-moveit declare: `B601_BUS` and
-  `B601_ENABLE` on every B601 adapter (`b601_rs_read` writes `B601_ENABLE: "0"`, so an exported `B601_ENABLE=1`
-  cannot power the motors there), `B601_HW_CONFIG` and `B601_GRAVITY` on the real and read adapters, the app's
-  variables and the executor's tolerances and scales. Variables no flow writes (`ARM_TRUTH_LOG`,
-  `B601_FAKE_START`, ...) still pass from the shell.
+  real-arm step. The rendered flows write the ones the manifest and dora-moveit declare: `B601_BUS`,
+  `B601_ENABLE` and `B601_GRIPPER` on every B601 adapter (`b601_rs_read` writes `B601_ENABLE: "0"`, so an exported
+  `B601_ENABLE=1` cannot power the motors there; the real and read flows write `B601_GRIPPER: "0"`),
+  `B601_HW_CONFIG` and `B601_GRAVITY` on the real and read adapters, the app's variables and the executor's
+  tolerances and scales. Variables no flow writes (`ARM_TRUTH_LOG`, `B601_FAKE_START`, `B601_FAKE_GRIPPER_OBJECT`,
+  ...) still pass from the shell.
 - **Arrival tolerance 0.04 rad on the real arm** (P4: base and wrist roll at kp 50 stop 0.03-0.04 short, static
   friction): the real flows set `ARRIVAL_TOLERANCE` and `APP_ARRIVAL_TOLERANCE` to 0.04, and L1 on the real arm
   runs with `--set arrival_tolerance=0.04`. The fake arm and the simulation use the contract's default 0.02.
@@ -502,35 +751,43 @@ terminal. Start this (prepared shell, repository root) after `mkdir`, before the
 
 ```bash
 W=$(ls -dt build/real/*/ | head -1); echo $W
-tail -F $W/{boot,follow,expiry,stop,estop,estop_bad,limits,upstream}/dora.log 2>/dev/null \
-    | grep --line-buffered -E '\[b601_rs\]|Traceback|ERROR'
+tail -F $W/{boot,follow,expiry,stop,estop,estop_bad,limits,upstream,ee_move,ee_estop,ee_bad,ee_stop}/dora.log \
+    2>/dev/null | grep --line-buffered -E '\[b601_rs\]|Traceback|ERROR'
 ```
+
+(The last four, `ee_*`, are the gripper scenarios of a run with `--end-effector gripper` (P10); without it their
+logs never appear and `tail` waits on them silently.)
 
 **The failure grep**, in a third terminal (same `W`). It must print nothing:
 
 ```bash
 grep -hE 'fault=(link_lost|over_temperature|tracking_error)|WARNING|ERROR|did not reach the motors|Traceback' \
-    $W/*/dora.log | grep -vE 'arm still sinking after|motors left damping \(kp 0\), not disabled'
+    $W/*/dora.log \
+    | grep -vE 'arm still sinking after|(motors|joints) left damping \(kp 0\)(, gripper holding)?, not disabled'
 ```
 
-(Only the `motors left damping (kp 0), not disabled` lines of an arm still sinking after 8 s or not at rest after
-a latched end are excluded: they are handled as in the rules above, not as failures. A not-at-rest end in a
-scenario that was not latched is a failure, and it always comes with its own `WARNING: lowering on exit ...`
-line, which is not excluded. The other exit warnings stay visible: `no feedback for the 8 s of damping on
-exit` and `interrupted while damping on exit` are cut-at-once cases, and `bus error while damping on exit` /
-`damping on exit failed (bus error)` mean support the arm and cut once it rests. dora's own `WARN ... dropping event` lines
-are expected and not matched.)
+(Only the `motors left damping (kp 0), not disabled` lines of an arm still sinking after 8 s or not at rest after a
+latched end are excluded: they are handled as in the rules above, not as failures. With the gripper
+(`B601_GRIPPER=1`, P10) the node says `joints left damping (kp 0), gripper holding, not disabled` instead, which is
+excluded too; `joints left damping (kp 0), gripper damping` comes only after a gripper fault and is not excluded. A
+not-at-rest end in a scenario that was not latched is a failure, and it always comes with its own `WARNING: lowering
+on exit ...` line, which is not excluded. The other exit warnings stay visible: `no feedback for the 8 s of damping
+on exit` and `interrupted while damping on exit` are cut-at-once cases, and `bus error while damping on exit` /
+`damping on exit failed (bus error)` mean support the arm and cut once it rests. dora's own `WARN ... dropping
+event` lines are expected and not matched.)
 
 **`--confirm-each`: one Enter per scenario.** Before each scenario the runner prints
 `[l1] [i/N] <scenario>: <what it does>` and waits for Enter. Before pressing Enter:
 
-1. The person at the arm confirms that joints 2 and 3 rest on their stops, and says go. After the previous
-   scenario, its last line in the second terminal is `[b601_rs] motors disabled`. If it was `motors left damping`
-   after `arm still sinking after 8 s`, the motors still hold the damp frame (kp 0): handle it as in the rules
-   (rest, cut the 48 V, 48 V on) first; the same after `arm not at rest on its stops` (support, lower it by hand,
-   cut the 48 V, 48 V on). After `no feedback for the 8 s of damping on exit` or `interrupted while
-   damping on exit`: cut the 48 V at once and stop the run. After `bus error while damping on exit` or `damping on
-   exit failed (bus error)`: support the arm, cut the 48 V once it rests, and stop the run.
+1. The person at the arm confirms that joints 2 and 3 rest on their stops, and says go; in a run with the gripper
+   (P10), also that nothing and no hand is between the jaws (the `ee_*` scenarios open and close the gripper, the
+   arm does not move in them). After the previous scenario, its last line in the second terminal is `[b601_rs]
+   motors disabled`. If it was `motors left damping` (with the gripper: `joints left damping (kp 0), gripper
+   holding`) after `arm still sinking after 8 s`, the motors still hold the damp frame (kp 0): handle it as in the
+   rules (rest, cut the 48 V, 48 V on) first; the same after `arm not at rest on its stops` (support, lower it by
+   hand, cut the 48 V, 48 V on). After `no feedback for the 8 s of damping on exit` or `interrupted while damping on
+   exit`: cut the 48 V at once and stop the run. After `bus error while damping on exit` or `damping on exit failed
+   (bus error)`: support the arm, cut the 48 V once it rests, and stop the run.
 2. From the second prompt on: the failure grep prints nothing. At the first prompt there are no logs yet.
 
 `q` + Enter, Ctrl-D or Ctrl-C stops the run: no further scenario, no report, exit 130. The prompt is written to
@@ -681,6 +938,38 @@ press ended both runs cleanly. That wrapper is now `tools/run_real.sh`, and P3-P
 dora drops at most a few `tick` inputs of `arm` while the node enables (start-up only) and `robot_state` inputs of
 `planning_scene` (it reads once a second): queue-size warnings in the log, not faults.
 
+### P9-P12: the gripper and the command flow on the real arm
+
+Not run yet. These steps are the user's, **each with its own go**, under the rules of
+[Bring-up on the real arm](#bring-up-on-the-real-arm) (a person at the arm with a hand on the 48 V switch; the
+command, what to expect and when to cut the 48 V agreed before each powered run). Run them inside tmux
+(`tmux new -s b601`, reattach with `tmux attach -t b601`), start every powered dataflow with `tools/run_real.sh
+<flow>.gen.yml` (not plain `dora run`; the L1 runner has its own one-SIGINT guard), and stop it with **Ctrl-C once**,
+then wait for `[b601_rs] motors disabled`. **Take any object out of the gripper before stopping a flow**: the gripper
+lets go at the rest pose (rule 4 of [The gripper](#the-gripper)). While the motors are on, do not push the jaws by
+hand: a jaw pushed open more than 0.3 for about 0.5 s is `tracking_error:gripper`, and the whole arm then damps
+(rule 2).
+
+| Step | Powers motors | What | Pass when |
+|---|---|---|---|
+| P9 calibration and floor | no, then yes | 1. Motors off: `python tools/read_state.py --gripper --seconds 60` with the gripper opened fully and closed by hand: the summary line `gripper  motor [min, max] rad ...` gives `open_pos` (the open end) and `closed_pos` (the closed end) for `config/b601_rs.hw.yaml`; then `calibrated: true`. 2. Powered: small gripper moves at low effort, to confirm the direction and the force. 3. The workspace floor: the gripper tip on the table by hand, the tool height read with the motors off, plus 3 cm. Then, a commit with the user's go: `b601_rs_real` gets `B601_GRIPPER: "1"` and `end_effector: {kind: gripper}`, and this README gets the real command flow with the measured box and a check that `ready` is clear of the table | motor 7 answers every read (no `NO ANSWER`); a second read with the new config shows opening 1.0 open and 0.0 closed; the powered moves go the commanded way at low force, no fault |
+| P10 L1 with the gripper | yes | L1 on the real adapter with `--confirm-each` (in `$REAL`) and the gripper: `$L1 $REAL --env B601_GRIPPER=1 --end-effector gripper --work $W` (a fresh `W`, the follow terminal and the failure grep as in P5-P8: both cover the twelve scenarios, the four `ee_*` included, and the gripper's wording of the exit lines) | `level: L1 PASS (overridden: arrival_tolerance=0.04)` with E1-E4 PASS; the failure grep prints nothing |
+| P11 the command flow with the CLI | yes | the real command flow (written in P9, with the measured box) and `dora-moveit-arm`: `home`, `ready`, 5 cm left / right / up / down from `ready` and back, `gripper_open` / `gripper_close` | every move `SUCCEEDED`; the gripper `reached` (or `blocked` on an object); the move chosen for P12's refusal (below) ends `ABORTED` `workspace` with `--plan-only`, the arm not moved; one Ctrl-C: `motors disabled` |
+| P12 the same through Octos | yes | the steps of P11 from Octos (bridge -> moveit-arm-dora-node 0.2.0 -> arm_api), its shell tools denied, and one move the box refuses (checked in P11 with `--plan-only`, below). Needs an Octos skill for this arm (a separate plan) | as P11; the box's move refused `workspace`, the arm not moved |
+
+**P12's refused move must be checked against the measured box, never the fake flow's stand-in box.** A move picked
+because it leaves the stand-in box (floor 0.20 m) can lie inside a measured box with a lower floor, and would then
+run on the real arm. Pick a move whose path leaves the box away from the table: through a side wall (`ymin`,
+`ymax`), the far wall (`xmax`) or the ceiling (`zmax`), never down toward the floor; for example a `move_joints`
+that turns joint 1 (the base) until the tool, at its own height, passes a side wall. Check it in P11, on the real
+command flow with the measured box, from the pose P12 starts at, with `--plan-only` (`dora-moveit-arm
+--port <app port> move_joints <six joints> --plan-only --wait 30`): arm_api plans the path and checks it against the
+box and sends nothing to the arm, so the arm does not move. It must end `ABORTED` with reason `workspace`; anything
+else (`SUCCEEDED`: the move is inside the box; `ik_limits`: the IK cannot reach it and the box was never checked, as
+`move_relative 0 0 -0.10` from `ready` on the fake arm) means pick another move. The same check on the fake arm (no
+hardware) is a useful rehearsal only when the fake flow is rendered with the measured `ARM_COMMAND_WORKSPACE`; it
+does not replace the check on the real flow.
+
 ## Known limits
 
 - **Plan in free space only.** dora-moveit's OMPL planner checks collisions with a built-in kinematic model
@@ -688,7 +977,20 @@ dora drops at most a few `tick` inputs of `arm` while the node enables (start-up
   collision checks).
 - The MuJoCo model has no self-collision (the convex hulls of neighbouring links overlap); the arm collides with
   the floor only.
-- The gripper (motor ID 7) is not driven.
+- **The gripper (motor 7) is driven on the fake arm only.** On the real arm `B601_GRIPPER` is pinned `"0"` (the
+  real and read flows) until P9 calibrates it: `open_pos` / `closed_pos` and the gains are Seeed's plugin's,
+  unverified on this arm. The simulation has no gripper.
+- **A gripper left enabled at exit.** Motor 7 is disabled only with the arm at rest (rule 4 of
+  [The gripper](#the-gripper)). When the exit cannot bring the arm to rest (after an estop or a hardware fault, a
+  lowering that stopped, an arm still sinking, a bus error), motor 7 is left enabled holding its last target (the
+  squeeze after `blocked`: about 0.29 Nm at the default effort; damping after its own fault), unsupervised, as the
+  joints are left damping by the arm's own exit (`joints left damping (kp 0), gripper holding`): take the object
+  out, support the arm, cut the 48 V.
+- **No squeeze after an early stop.** A stop, an estop or dora's STOP that comes while a close presses on an
+  object, before the close ended `blocked`, holds the opening measured then: about zero squeeze, so the object can
+  slip (also during the exit's lowering).
+- **A pushed jaw latches the arm.** With the hold fixed (at a target or a contact), jaws pushed open more than 0.3
+  for about 0.5 s fault `tracking_error:gripper`, and by rule 2 the whole arm damps.
 - The velocity a RobStride motor reports does not match the derivative of its position in scale or sign (noted
   in the vendor's code). `arm_joint_state` reports `velocity: null`; stillness is judged from positions.
 - `release` while a hardware fault is still present is answered `done` with the estop still set (the latch is
