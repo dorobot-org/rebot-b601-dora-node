@@ -418,7 +418,10 @@ The fault and exit rules:
 2. **A fault of the gripper itself** (`link_lost`, `over_temperature:gripper` above 70 C, `tracking_error:gripper`):
    the whole arm latches an estop with that reason and damps, and the gripper damps too (kp 0), **so what it holds
    can fall**. The node's fault line names the gripper (`... fault=over_temperature:gripper ... gripper_temp_c=...`).
-   Only `release` clears it; a release while the gripper's fault is still read latches again at once.
+   A gripper `link_lost` shows as `fault=link_lost`, like the arm's: the detail at the end of the fault line says
+   whose, `(no feedback from gripper)` or `(no fresh feedback from gripper for 5 reads)` for the gripper, the
+   joints' names for the arm (both, joined by `;`, when both were lost in one read). Only `release` clears it; a
+   release while the gripper's fault is still read latches again at once.
 3. **After `blocked` the holding force is lowered** to the squeeze above, so the stall current stays low and the
    motor does not heat toward the 70 C fault.
 4. **At exit the gripper is disabled only after the arm is at rest**, with the joints: a held object is let go at the
@@ -906,7 +909,7 @@ hand: a jaw pushed open more than 0.3 for about 0.5 s is `tracking_error:gripper
 |---|---|---|---|
 | P9 calibration and floor | no, then yes | 1. Motors off: `python tools/read_state.py --gripper --seconds 60` with the gripper opened fully and closed by hand: the summary line `gripper  motor [min, max] rad ...` gives `open_pos` (the open end) and `closed_pos` (the closed end) for `config/b601_rs.hw.yaml`; then `calibrated: true`. 2. Powered: small gripper moves at low effort, to confirm the direction and the force. 3. The workspace floor: the gripper tip on the table by hand, the tool height read with the motors off, plus 3 cm. Then, a commit with the user's go: `b601_rs_real` gets `B601_GRIPPER: "1"` and `end_effector: {kind: gripper}`, and this README gets the real command flow with the measured box and a check that `ready` is clear of the table | motor 7 answers every read (no `NO ANSWER`); a second read with the new config shows opening 1.0 open and 0.0 closed; the powered moves go the commanded way at low force, no fault |
 | P10 L1 with the gripper | yes | L1 on the real adapter with `--confirm-each` (in `$REAL`) and the gripper: `$L1 $REAL --env B601_GRIPPER=1 --end-effector gripper --work $W` (a fresh `W`, the follow terminal and the failure grep as in P5-P8: both cover the twelve scenarios, the four `ee_*` included, and the gripper's wording of the exit lines) | `level: L1 PASS (overridden: arrival_tolerance=0.04)` with E1-E4 PASS; the failure grep prints nothing |
-| P11 the command flow with the CLI | yes | the real command flow (written in P9, with the measured box) and `dora-moveit-arm`: `home`, `ready`, 5 cm left / right / up / down from `ready` and back, `gripper_open` / `gripper_close` | every move `SUCCEEDED`; the gripper `reached` (or `blocked` on an object); one Ctrl-C: `motors disabled` |
+| P11 the command flow with the CLI | yes | the real command flow (written in P9, with the measured box) and `dora-moveit-arm`: `home`, `ready`, 5 cm left / right / up / down from `ready` and back, `gripper_open` / `gripper_close` | every move `SUCCEEDED`; the gripper `reached` (or `blocked` on an object); the move chosen for P12's refusal (below) ends `ABORTED` `workspace` with `--plan-only`, the arm not moved; one Ctrl-C: `motors disabled` |
 | P12 the same through Octos | yes | the steps of P11 from Octos (bridge -> moveit-arm-dora-node 0.2.0 -> arm_api), its shell tools denied, and one move the box refuses (checked in P11 with `--plan-only`, below). Needs an Octos skill for this arm (a separate plan) | as P11; the box's move refused `workspace`, the arm not moved |
 
 **P12's refused move must be checked against the measured box, never the fake flow's stand-in box.** A move picked
