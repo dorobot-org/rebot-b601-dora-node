@@ -9,8 +9,9 @@ import numpy as np
 import pytest
 from conftest import FakeClock, hw_variant
 
-from b601_rs_node.bus import FakeBus
-from b601_rs_node.controller import EXIT_BLOCK_S, EXIT_TOTAL_S, FF_RAMP_S, ArmController
+from b601_rs_node.bus import GRIPPER, FakeBus
+from b601_rs_node.controller import EXIT_BLOCK_S, EXIT_TOTAL_S, FF_RAMP_S, KINDS, ArmController
+from b601_rs_node.gripper import GripperMotor
 from b601_rs_node.hwconfig import load_hw_config
 
 from conftest import REPO
@@ -983,3 +984,222 @@ def test_a_rest_pose_outside_the_limits_is_refused():
     hw = replace(HW, rest_positions=(0.0, 0.0, -2.0))  # joint4 below its lower limit -1.39
     with pytest.raises(ValueError, match="rest_pose outside the joint limits: joint4"):
         ArmController(FakeBus(hw, START), hw, LOWER, UPPER, VMAX)
+
+
+# ---------------------------------------------------------------- gripper (motor 7): read, held, disabled with the arm
+
+G = HW.gripper
+
+
+def make_gripper(start_joints=START, opening=1.0, obj=None, silent=(), bus_cls=FakeBus):
+    """The arm with the gripper on motor 7 (the fake gripper at ``opening``; ``obj``: an object a closing gripper
+    stops at)."""
+    clock = FakeClock()
+    bus = bus_cls(HW, start_joints, silent=silent, gripper_start=opening, gripper_object=obj)
+    grip = GripperMotor(bus, G, HW.max_temperature_c, HW.stale_feedback_ticks, HW.tracking_breach_ticks, period=DT)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep, gripper=grip)
+    return bus, arm, grip, clock
+
+
+def gripper_frames(bus, n=0):
+    return [c for c in bus.commands[n:] if c[0] == GRIPPER]
+
+
+def opening_of(frame):
+    """The opening a frame (joint, pos, vel, kp, kd, tau) commands."""
+    return G.to_opening(frame[1])
+
+
+def control_cycles(arm, clock, n, joints):
+    """``n`` control cycles as the node runs them (read, then drive), the arm held at ``joints``; ``clock`` is the
+    control time."""
+    for _ in range(n):
+        clock.t += DT
+        arm.read(clock.t)
+        arm.drive("hold", np.array(joints), clock.t)
+
+
+def close_gripper_to(arm, grip, clock, cycles, joints=LIFTED):
+    """The gripper commanded to close (toward 0) from fully open, for ``cycles`` control cycles."""
+    grip.move(0.0)
+    control_cycles(arm, clock, cycles, joints)
+
+
+def test_gripper_silent_at_start_enables_nothing():
+    # Review Focus: B601_GRIPPER=1 with motor 7 silent at start: no motor is enabled, the error names the gripper
+    bus, arm, grip, clock = make_gripper(silent=(GRIPPER,))
+    with pytest.raises(RuntimeError, match="no feedback from gripper"):
+        arm.start(enable=True)
+    assert bus.enable_calls == 0 and bus.commands == []
+    assert arm.close() == "never_enabled" and bus.commands == []
+    # read only first, then motor 7 falls silent before the enable: refused the same way
+    bus, arm, grip, clock = make_gripper()
+    arm.start(enable=False)
+    bus.silent.add(GRIPPER)
+    with pytest.raises(RuntimeError, match="no feedback from gripper"):
+        arm.enable()
+    assert bus.enable_calls == 0 and bus.commands == []
+
+
+def test_enable_holds_the_gripper_where_measured():
+    bus, arm, grip, clock = make_gripper(opening=0.7)
+    arm.start(enable=True)
+    frames = gripper_frames(bus)
+    assert len(frames) == 1  # no motion at start: motor 7 holds where it is
+    assert opening_of(frames[0]) == pytest.approx(0.7) and frames[0][3] > 0.0
+    assert bus.commands[-1][0] == GRIPPER and grip.mode == "hold"  # after the arm's hold
+
+
+def test_every_drive_sends_a_gripper_frame():
+    bus, arm, grip, clock = make_gripper(opening=0.7)
+    arm.start(enable=False)
+    for kind in KINDS:  # read only: nothing to any motor
+        arm.drive(kind, None if kind in ("damp", "none") else np.array(START), 0.0)
+    assert bus.commands == []
+    arm.enable()
+    grip.move(0.0)
+    t = 0.0
+    for kind in ("hold", "track", "estop", "damp", "hold"):
+        t += DT
+        n = len(bus.commands)
+        arm.drive(kind, None if kind == "damp" else np.array(START), t)
+        assert [c[0] for c in bus.commands[n:]] == list(HW.joints) + [GRIPPER]  # one gripper frame, after the arm's
+        assert bus.commands[-1][3] > 0.0  # the gripper keeps its own setting: the arm damping does not damp it
+    assert grip.cmd == pytest.approx(0.7 - 5 * G.max_speed * DT)  # its move went on, one step per drive
+    n = len(bus.commands)
+    arm.drive("none", None, t + DT)
+    assert bus.commands[n:] == []
+
+
+class DisableRecordingBus(FakeBus):
+    """Records how many frames had been sent when the motors were disabled."""
+
+    frames_at_disable = None
+
+    def disable_all(self):
+        if self.frames_at_disable is None:
+            self.frames_at_disable = len(self.commands)
+        super().disable_all()
+
+
+@pytest.mark.parametrize("obj", [None, 0.6], ids=["free", "on_an_object"])
+def test_stop_while_closing_holds_through_the_exit(obj):
+    # Review Focus: dora's STOP while the gripper is closing (free, or pressing on an object with its command
+    # max_lead ahead): through the whole exit (lowering, then damping) it holds where it was measured, it does not
+    # keep closing, it does not open; it is disabled with the other motors, only once the arm is at rest (rule 4)
+    bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0, obj=obj, bus_cls=DisableRecordingBus)
+    arm.start(enable=True)
+    close_gripper_to(arm, grip, clock, 21 if obj is None else 40)
+    assert grip.opening == pytest.approx(0.6) and grip.cmd < grip.opening - 0.01  # closing: the command leads
+    n = len(bus.commands)
+    assert arm.close(lower=True) == "disabled"
+    arm_frames = [c for c in bus.commands[n:] if c[0] != GRIPPER]
+    frames = gripper_frames(bus, n)
+    assert any(c[3] > 0.0 for c in arm_frames) and any(c[3] == 0.0 for c in arm_frames)  # lowered, then damped
+    assert len(frames) == len(arm_frames) / len(HW.joints)  # one gripper frame with every arm frame, all along
+    for f in frames:
+        assert opening_of(f) == pytest.approx(0.6, abs=G.max_speed * DT) and f[3] > 0.0
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(0.6, abs=G.max_speed * DT)
+    assert bus.disable_calls == 1 and bus.frames_at_disable == len(bus.commands)  # the disable last: no frame after
+    assert arm.at_rest()
+
+
+def test_arm_not_at_rest_leaves_the_gripper_holding():
+    # still but lifted (friction): the arm is left damping, nothing is disabled, the gripper keeps holding
+    bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0)
+    arm.start(enable=True)
+    close_gripper_to(arm, grip, clock, 21)
+    assert arm.close() == "not_at_rest"
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert all(bus.last_kp(j) == 0.0 for j in HW.joints)
+    pos, _vel, kp, _kd, _tau = bus.last_gripper_frame()
+    assert kp > 0.0 and G.to_opening(pos) == pytest.approx(0.6) and grip.mode == "hold"
+    assert bus.commands[-1][0] == GRIPPER
+
+
+class InterruptAtBus(FakeBus):
+    """A KeyboardInterrupt instead of frame number ``at`` (counting every frame sent), once."""
+
+    at = None
+
+    def send_mit(self, joint, pos, vel, kp, kd, tau):
+        if self.at is not None and len(self.commands) == self.at:
+            self.at = None
+            raise KeyboardInterrupt
+        super().send_mit(joint, pos, vel, kp, kd, tau)
+
+
+def test_interrupted_exit_sends_the_gripper_hold_once_more():
+    # an interrupt in the exit's first drive, before the gripper's frame: motor 7 would be left on its last closing
+    # frame; it gets its hold (where measured) once more, after the arm's damp frames, and nothing is disabled
+    bus, arm, grip, clock = make_gripper(start_joints=LIFTED, opening=1.0, bus_cls=InterruptAtBus)
+    arm.start(enable=True)
+    close_gripper_to(arm, grip, clock, 21)
+    assert G.to_opening(bus.last_gripper_frame()[0]) == pytest.approx(0.58)  # the last closing frame
+    bus.at = len(bus.commands) + len(HW.joints) - 1  # the arm's last frame of the exit's first drive
+    with pytest.raises(KeyboardInterrupt):
+        arm.close(lower=True)
+    assert bus.at is None  # the interrupt did come
+    assert bus.disable_calls == 0 and bus.enabled is True
+    assert all(bus.last_kp(j) == 0.0 for j in HW.joints)
+    pos, _vel, kp, _kd, _tau = bus.last_gripper_frame()
+    assert kp > 0.0 and G.to_opening(pos) == pytest.approx(0.6)
+    assert bus.commands[-1][0] == GRIPPER
+
+
+class FailingDampGripperBus(FakeBus):
+    """Every damp frame (kp 0) to a joint raises OSError while ``failing``."""
+
+    failing = True
+
+    def send_mit(self, joint, pos, vel, kp, kd, tau):
+        if self.failing and joint != GRIPPER and kp == 0.0:
+            raise OSError(105, "No buffer space available")
+        super().send_mit(joint, pos, vel, kp, kd, tau)
+
+
+def test_damp_failed_sends_the_gripper_frame_once_more():
+    # the bus fails through the whole exit damping and works again when close() gives up: the damp frame goes out
+    # once more to every joint, then the gripper's hold; nothing is disabled
+    bus, arm, grip, clock = make_gripper(start_joints=REST, opening=0.5, bus_cls=FailingDampGripperBus)
+    arm.start(enable=True)
+    real_exit_damp = arm.exit_damp
+
+    def exit_damp(*a, **k):
+        ok = real_exit_damp(*a, **k)
+        bus.failing = False  # the bus is back
+        return ok
+
+    arm.exit_damp = exit_damp
+    n = len(bus.commands)
+    assert arm.close() == "damp_failed"
+    assert [c[0] for c in bus.commands[n:]] == list(HW.joints) + [GRIPPER]
+    assert all(c[3] == 0.0 for c in bus.commands[n:-1]) and bus.commands[-1][3] > 0.0
+    assert opening_of(bus.commands[-1]) == pytest.approx(0.5)
+    assert bus.disable_calls == 0
+
+
+def test_read_judges_the_gripper_apart_from_the_arm():
+    bus, arm, grip, clock = make_gripper(opening=0.5)
+    arm.start(enable=True)
+    assert arm.read(0.0) is None and arm.gripper_fault is None
+    bus.silent.add(GRIPPER)
+    assert arm.read(DT) is None  # the arm is well: motor 7 missing is the gripper's fault
+    assert arm.gripper_fault == "link_lost" and "gripper" in grip.fault_detail
+    bus.temps["joint3"] = HW.max_temperature_c + 1
+    assert arm.read(2 * DT) == "over_temperature:joint3" and arm.gripper_fault == "link_lost"  # each its own
+    bus.silent.clear()
+    bus.temps.clear()
+    assert arm.read(3 * DT) is None and arm.gripper_fault is None
+
+
+def test_without_gripper_nothing_changes():
+    # motor 7 on the bus (here silent) is never read nor sent a frame by an arm without a gripper
+    bus = FakeBus(HW, LIFTED, silent=(GRIPPER,), gripper_start=0.5)
+    _, arm, clock = make(bus=bus)
+    assert arm.gripper is None
+    arm.start(enable=True)
+    control_cycles(arm, clock, 10, LIFTED)
+    assert arm.gripper_fault is None
+    assert arm.close(lower=True) == "disabled"
+    assert bus.commands and gripper_frames(bus) == []
