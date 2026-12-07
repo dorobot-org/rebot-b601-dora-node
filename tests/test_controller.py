@@ -1041,6 +1041,21 @@ def test_gripper_silent_at_start_enables_nothing():
     assert bus.enable_calls == 0 and bus.commands == []
 
 
+def test_the_gripper_stale_count_starts_from_zero_at_start():
+    # the seed reads of start and enable (answers that are not fresh, e.g. to the disable frames of a read) are not
+    # carried into the run: as for the joints, link_lost needs stale_feedback_ticks stale reads after the enable
+    bus, arm, grip, clock = make_gripper()
+    bus.freeze(GRIPPER)
+    arm.start(enable=True)  # two seed reads (start, enable), neither fresh
+    faults = []
+    for _ in range(HW.stale_feedback_ticks):
+        clock.t += DT
+        assert arm.read(clock.t) is None  # the arm's own feedback is fresh
+        faults.append(arm.gripper_fault)
+    assert faults == [None] * (HW.stale_feedback_ticks - 1) + ["link_lost"]
+    assert "no fresh feedback from gripper" in grip.fault_detail
+
+
 def test_enable_holds_the_gripper_where_measured():
     bus, arm, grip, clock = make_gripper(opening=0.7)
     arm.start(enable=True)

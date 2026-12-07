@@ -81,6 +81,10 @@ class GripperMotor:
             self._breach = 0
         return None
 
+    def reset_stale(self) -> None:
+        """Forget the stale reads counted so far: at start (``ArmController._seed``), as for the joints."""
+        self._stale = 0
+
     # ---------------------------------------------------------------- settings
     def hold(self, opening: float, effort: Optional[float] = None) -> None:
         self.mode, self.cmd, self.effort = "hold", opening, effort

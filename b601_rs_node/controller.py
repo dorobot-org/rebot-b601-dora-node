@@ -213,6 +213,8 @@ class ArmController:
         if missing:
             raise RuntimeError(f"no feedback from {', '.join(missing)}: check power, CAN wiring and motor IDs")
         self._stale[:] = 0
+        if self.gripper is not None:
+            self.gripper.reset_stale()
         self.cmd = self.q.copy()
 
     @property
