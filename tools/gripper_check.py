@@ -120,100 +120,106 @@ def run(hw, targets, effort=0.0, pause=1.0, out=print, bus=None, clock=time.mono
     kp = g.kp_min + (g.kp_max - g.kp_min) * effort
     stroke = abs(g.open_pos - g.closed_pos)
     ints = _Interrupts()
-    previous = {s: signal.signal(s, ints) for s in SIGNALS}
+    previous = {}  # the handlers replaced: put back last, after the verdict
     enabled = False  # from the enable attempt on: motor 7 may be on
     try:
-        bus.open()
-        bus.request(GRIPPER)  # motors off: a disable frame, answered with a status frame
-        bus.poll()
-        if not gm.measure() or not gm.fresh:
-            return _end(res, "REFUSED", f"motor {g.can_id} does not answer: check the 48 V, CAN and its id")
-        fault = gm.read(clock())
-        if fault:
-            return _end(res, "REFUSED", f"{fault} ({gm.fault_detail})")
         try:
-            gm.check_start()
-        except RuntimeError as e:
-            return _end(res, "REFUSED", str(e))
-        start = res["start"] = gm.raw_opening
-        why = _step_refusal(start, targets)
-        if why:
-            return _end(res, "REFUSED", why)
-        out(f"[gripper_check] motor {g.can_id} reads opening {start:.3f} (motor {g.to_motor(start):+.4f} rad), "
-            f"{gm.temp_c:.1f} C; config open_pos {g.open_pos:+.4f}, closed_pos {g.closed_pos:+.4f} "
-            f"(stroke {stroke:.3f} rad)")
-        out(f"[gripper_check] effort {effort:.2f}: kp {kp:.1f}, kd {g.kd}; torque bound while moving kp x max_lead x "
-            f"stroke = {kp * g.max_lead * stroke:.2f} Nm; steps {' -> '.join(f'{t:.3f}' for t in [start] + targets)}")
-        core = GripperCore(gm.opening, reached_tol=g.reached_tol, stall_eps=g.stall_eps, stall_s=g.stall_s)
-        gm.reset_stale()
-        bus.set_mode_mit()
-        gm.hold(start, effort)
-        enabled = True
-        bus.enable_all()
-        gm.send(clock())
-        out(f"[gripper_check] ENABLED motor {g.can_id} only (joints 1-6 not on the bus), holding at {start:.3f}")
-        moved, fault = _hold(bus, gm, clock, sleep, period, HOLD_S, start)
-        res["start_moved"] = moved
-        if fault:
-            return _end(res, "FAIL", fault)
-        out(f"[gripper_check] start hold {HOLD_S:.1f} s: moved at most {moved:.3f} (limit {START_STILL})")
-        if moved > START_STILL:
-            return _end(res, "FAIL", f"start hold: moved {moved:.3f} (limit {START_STILL})")
-        for k, target in enumerate(targets, 1):
-            step = _step(bus, gm, core, clock, sleep, period, k, target, effort, kp, stroke)
-            res["steps"].append(step)
-            fault = step["fault"]
-            if step["result"] == "reached":  # hold at the target for the pause, then read where it settled
-                _, fault = _hold(bus, gm, clock, sleep, period, pause, None)
-                step["settled"] = gm.raw_opening
-            elif step["result"] == "blocked":
-                gm.hold(gm.raw_opening, effort)  # no squeeze on whatever stopped it
-                gm.send(clock())
-            way = "closing" if target < step["start"] else "opening"
-            settled = f", {step['settled']:.3f} after {pause:.1f} s" if "settled" in step else ""
-            out(f"[gripper_check] step {k}/{len(targets)}: {step['start']:.3f} -> {target:.3f} ({way} "
-                f"{abs(target - step['start']):.3f}): {step['result']} {step['end']:.3f} in {step['seconds']:.2f} s"
-                f"{settled}; lead max {step['lead']:.3f} ({step['torque_nm']:.2f} Nm); {gm.temp_c:.1f} C")
-            if step["result"] != "reached":
-                return _end(res, "FAIL", f"step {k} {step['result']} at {step['end']:.3f}, target {target:.3f}, gap "
-                            f"{step['gap']:.3f} ({step['torque_end_nm']:.2f} Nm at the stop)"
-                            + (f": {fault}" if fault else ""))
+            for s in SIGNALS:  # in the try: off the main thread this raises ValueError, a REFUSED like any error
+                previous[s] = signal.getsignal(s)  # noted first: a signal as the new one goes in leaves none behind
+                signal.signal(s, ints)
+            bus.open()
+            bus.request(GRIPPER)  # motors off: a disable frame, answered with a status frame
+            bus.poll()
+            if not gm.measure() or not gm.fresh:
+                return _end(res, "REFUSED", f"motor {g.can_id} does not answer: check the 48 V, CAN and its id")
+            fault = gm.read(clock())
+            if fault:
+                return _end(res, "REFUSED", f"{fault} ({gm.fault_detail})")
+            try:
+                gm.check_start()
+            except RuntimeError as e:
+                return _end(res, "REFUSED", str(e))
+            start = res["start"] = gm.raw_opening
+            why = _step_refusal(start, targets)
+            if why:
+                return _end(res, "REFUSED", why)
+            out(f"[gripper_check] motor {g.can_id} reads opening {start:.3f} (motor {g.to_motor(start):+.4f} rad), "
+                f"{gm.temp_c:.1f} C; config open_pos {g.open_pos:+.4f}, closed_pos {g.closed_pos:+.4f} "
+                f"(stroke {stroke:.3f} rad)")
+            steps = " -> ".join(f"{t:.3f}" for t in [start] + targets)
+            out(f"[gripper_check] effort {effort:.2f}: kp {kp:.1f}, kd {g.kd}; torque bound while moving kp x "
+                f"max_lead x stroke = {kp * g.max_lead * stroke:.2f} Nm; steps {steps}")
+            core = GripperCore(gm.opening, reached_tol=g.reached_tol, stall_eps=g.stall_eps, stall_s=g.stall_s)
+            gm.reset_stale()
+            bus.set_mode_mit()
+            gm.hold(start, effort)
+            enabled = True
+            bus.enable_all()
+            gm.send(clock())
+            out(f"[gripper_check] ENABLED motor {g.can_id} only (joints 1-6 not on the bus), holding at {start:.3f}")
+            moved, fault = _hold(bus, gm, core, clock, sleep, period, HOLD_S, start)
+            res["start_moved"] = moved
             if fault:
                 return _end(res, "FAIL", fault)
-            if abs(step["settled"] - target) > g.reached_tol:
-                return _end(res, "FAIL", f"step {k} settled at {step['settled']:.3f}, target {target:.3f} (more than "
-                            f"{g.reached_tol} away after the pause)")
-        return _end(res, "PASS", f"{len(targets)}/{len(targets)} reached, start hold still, no fault")
-    except KeyboardInterrupt:
-        return _end(res, "FAIL" if enabled else "REFUSED", f"interrupted ({ints.name or 'Ctrl-C'})")
-    except Exception as e:  # reported as the verdict; motor 7 is disabled below all the same
-        return _end(res, "FAIL" if enabled else "REFUSED", f"{type(e).__name__}: {e}")
+            out(f"[gripper_check] start hold {HOLD_S:.1f} s: moved at most {moved:.3f} (limit {START_STILL})")
+            if moved > START_STILL:
+                return _end(res, "FAIL", f"start hold: moved {moved:.3f} (limit {START_STILL})")
+            for k, target in enumerate(targets, 1):
+                step = _step(bus, gm, core, clock, sleep, period, k, target, effort, kp, stroke)
+                res["steps"].append(step)
+                fault = step["fault"]
+                if step["result"] == "reached":  # hold at the target for the pause, then read where it settled
+                    _, fault = _hold(bus, gm, core, clock, sleep, period, pause, None)
+                    step["settled"] = gm.raw_opening
+                elif step["result"] == "blocked":
+                    gm.hold(gm.raw_opening, effort)  # no squeeze on whatever stopped it
+                    gm.send(clock())
+                way = "closing" if target < step["start"] else "opening"
+                settled = f", {step['settled']:.3f} after {pause:.1f} s" if "settled" in step else ""
+                out(f"[gripper_check] step {k}/{len(targets)}: {step['start']:.3f} -> {target:.3f} ({way} "
+                    f"{abs(target - step['start']):.3f}): {step['result']} {step['end']:.3f} in {step['seconds']:.2f} s"
+                    f"{settled}; lead max {step['lead']:.3f} ({step['torque_nm']:.2f} Nm); {gm.temp_c:.1f} C")
+                if step["result"] != "reached":
+                    return _end(res, "FAIL", f"step {k} {step['result']} at {step['end']:.3f}, target {target:.3f}, "
+                                f"gap {step['gap']:.3f} ({step['torque_end_nm']:.2f} Nm at the stop)"
+                                + (f": {fault}" if fault else ""))
+                if fault:
+                    return _end(res, "FAIL", fault)
+                if abs(step["settled"] - target) > g.reached_tol:
+                    return _end(res, "FAIL", f"step {k} settled at {step['settled']:.3f}, target {target:.3f} "
+                                f"(more than {g.reached_tol} away after the pause)")
+            return _end(res, "PASS", f"{len(targets)}/{len(targets)} reached, start hold still, no fault")
+        except KeyboardInterrupt:
+            return _end(res, "FAIL" if enabled else "REFUSED", f"interrupted ({ints.name or 'Ctrl-C'})")
+        except Exception as e:  # reported as the verdict; motor 7 is disabled below all the same
+            return _end(res, "FAIL" if enabled else "REFUSED", f"{type(e).__name__}: {e}")
+        finally:
+            ints.closing = True  # first, before any call: no signal from here on, the disable always runs
+            sent, why_not = _close(bus)
+            if enabled and sent:
+                out(f"[gripper_check] motor {g.can_id} disabled")
+            elif enabled:
+                out(f"[gripper_check] WARNING: the disable did not reach motor {g.can_id}{why_not}: cut the 48 V")
+                _end(res, "FAIL", (res["reason"] + "; " if res["reason"] else "") +
+                     f"the disable did not reach motor {g.can_id}{why_not}")
+            if ints.name and "interrupted" not in res["reason"]:  # interrupted inside an except clause above
+                _end(res, "FAIL" if enabled else "REFUSED",
+                     (res["reason"] + "; " if res["reason"] else "") + f"interrupted ({ints.name})")
+            out(_verdict(res))  # the last line, after the disable
+    except KeyboardInterrupt:  # the first signal inside an except clause above: the finally ran, the verdict is out
+        return res
     finally:
-        sent, why_not = _close(bus, ints)
-        for s, h in previous.items():
-            signal.signal(s, h if h is not None else signal.SIG_DFL)
-        if enabled and sent:
-            out(f"[gripper_check] motor {g.can_id} disabled")
-        elif enabled:
-            out(f"[gripper_check] WARNING: the disable did not reach motor {g.can_id}{why_not}: cut the 48 V")
-            _end(res, "FAIL", (res["reason"] + "; " if res["reason"] else "") +
-                 f"the disable did not reach motor {g.can_id}{why_not}")
-        if ints.name and not res["reason"]:  # interrupted outside the handlers above
-            _end(res, "FAIL" if enabled else "REFUSED", f"interrupted ({ints.name})")
-        out(_verdict(res))  # the last line, after the disable
+        for s, h in reversed(previous.items()):  # SIGINT's last: a late one (Python's handler raises) leaves no other
+            if signal.getsignal(s) is ints:  # only where it went in (off the main thread none did)
+                signal.signal(s, h if h is not None else signal.SIG_DFL)
 
 
-def _close(bus, ints):
-    """Disable motor 7 and close the bus. Returns (answered, why not); signals are ignored from here on."""
-    while True:
-        try:
-            ints.closing = True
-            try:
-                return bool(bus.close()), ""
-            except Exception as e:
-                return False, f" ({type(e).__name__}: {e})"
-        except KeyboardInterrupt:  # a signal that landed before `closing` was set: the disable still runs
-            continue
+def _close(bus):
+    """Disable motor 7 and close the bus. Returns (answered, why not). Signals are ignored by then (``closing``)."""
+    try:
+        return bool(bus.close()), ""
+    except Exception as e:
+        return False, f" ({type(e).__name__}: {e})"
 
 
 def _refusal(hw, targets, effort, pause):
@@ -245,8 +251,9 @@ def _step_refusal(start, targets):
     return ""
 
 
-def _tick(bus, gm, clock):
-    """One control period: read, judge, send. Returns a fault (after a damp frame) or None."""
+def _tick(bus, gm, core, clock):
+    """One control period: read, judge, send. GripperCore (once there is one) gets every reading, as the node feeds
+    it: a step's command then finds the gripper where it settled. Returns a fault (after a damp frame) or None."""
     bus.poll()
     gm.measure()
     now = clock()
@@ -255,16 +262,18 @@ def _tick(bus, gm, clock):
         gm.damp()
         gm.send(now)
         return f"FAULT {fault} ({gm.fault_detail})"
+    if core is not None:
+        core.on_measure(gm.opening, now)
     gm.send(now)
     return None
 
 
-def _hold(bus, gm, clock, sleep, period, seconds, ref):
+def _hold(bus, gm, core, clock, sleep, period, seconds, ref):
     """Run the current setting for `seconds`. Returns (largest |reading - ref|, or 0 without ref; fault or None)."""
     moved, end = 0.0, clock() + seconds
     while clock() < end:
         sleep(period)
-        fault = _tick(bus, gm, clock)
+        fault = _tick(bus, gm, core, clock)
         if fault:
             return moved, fault
         if ref is not None:
@@ -284,13 +293,11 @@ def _step(bus, gm, core, clock, sleep, period, k, target, effort, kp, stroke):
     lead, result, fault = 0.0, "timeout", None
     while clock() < deadline:
         sleep(period)
-        fault = _tick(bus, gm, clock)
+        fault = _tick(bus, gm, core, clock)
         if fault:
             result = "fault"
             break
-        now = clock()
         lead = max(lead, abs(gm.cmd - gm.raw_opening))
-        core.on_measure(gm.opening, now)
         ee = core.status()
         if ee.state in ("reached", "blocked"):
             result = ee.state

@@ -332,3 +332,126 @@ def test_drift_after_reached_fails():
     res, lines = go(bus, sleep_hook=hook)
     assert res["verdict"] == "FAIL" and "settled" in res["reason"]
     assert len(res["steps"]) == 1
+
+
+def test_a_signal_as_the_disable_begins_is_ignored(monkeypatch):
+    # a first SIGINT delivered just as the finally starts the disable (the check itself done): ignored, the disable
+    # runs, the verdict stands
+    bus = fake(1.0)
+    close = gripper_check._close
+
+    def late(*a):
+        os.kill(os.getpid(), signal.SIGINT)
+        return close(*a)
+
+    monkeypatch.setattr(gripper_check, "_close", late)
+    res, lines = go(bus)
+    assert res["verdict"] == "PASS" and not bus.enabled
+    assert lines[-2:] == ["[gripper_check] motor 7 disabled", lines[-1]] and lines[-1].startswith("gripper_check: PASS")
+
+
+def test_a_signal_inside_an_error_handler_still_returns_a_verdict(monkeypatch):
+    # an error after the enable, and the first SIGINT while it is being reported: disabled, run returns, no traceback
+    bus = Broken("enable")
+    end = gripper_check._end
+    fired = []
+
+    def interrupted(res, verdict, reason):
+        if "OSError" in reason and not fired:
+            fired.append(reason)
+            os.kill(os.getpid(), signal.SIGINT)
+        return end(res, verdict, reason)
+
+    monkeypatch.setattr(gripper_check, "_end", interrupted)
+    res, lines = go(bus)
+    assert fired and res["verdict"] == "FAIL" and "interrupted (SIGINT)" in res["reason"]
+    assert not bus.enabled and lines[-1].startswith("gripper_check: FAIL")
+
+
+def test_dead_time_after_a_previous_step_is_not_blocked():
+    # step 2's jaws start following 0.6 s late: GripperCore is fed every reading (the pause included), as the node
+    # feeds it, so the step starts where the gripper settled and the start grace applies
+    bus = fake(1.0)
+
+    def hook(t):
+        if 1.5 < t < 2.1:  # step 1 reached about 1.08 s, its 0.5 s pause ends about 1.58 s: step 2 starts stuck
+            bus.stuck.add(GRIPPER)
+        else:
+            bus.stuck.discard(GRIPPER)
+
+    res, lines = go(bus, pause=0.5, sleep_hook=hook)
+    assert res["verdict"] == "PASS", lines
+    assert res["steps"][1]["seconds"] > 0.4
+    # the premise: step 1 was judged reached before the jaws settled (a GripperCore not fed during the pause would
+    # start step 2 from that older reading)
+    assert abs(res["steps"][0]["end"] - res["steps"][0]["settled"]) > CAL.gripper.stall_eps
+
+
+def test_off_the_main_thread_is_refused_with_a_verdict():
+    import threading
+
+    bus, box = fake(1.0), {}
+    t = threading.Thread(target=lambda: box.update(r=go(bus)))
+    t.start()
+    t.join(10)
+    res, lines = box["r"]
+    assert res["verdict"] == "REFUSED" and "ValueError" in res["reason"]
+    assert bus.enable_calls == 0 and lines[-1].startswith("gripper_check: REFUSED")
+
+
+def test_signals_stay_handled_until_the_verdict_is_printed():
+    bus, seen = fake(1.0), []
+    before = signal.getsignal(signal.SIGINT)
+
+    def out(line):
+        seen.append((line, signal.getsignal(signal.SIGINT)))
+
+    clock = FakeClock()
+    run(CAL, [0.9, 1.0], pause=0.1, out=out, bus=bus, clock=clock, sleep=clock.sleep)
+    assert seen[-1][0].startswith("gripper_check: PASS")
+    assert isinstance(seen[-1][1], gripper_check._Interrupts)  # still the tool's handler at the verdict
+    assert signal.getsignal(signal.SIGINT) is before  # put back after it
+
+
+def test_a_signal_while_the_handlers_go_in_is_refused_and_every_one_comes_out(monkeypatch):
+    # the first SIGINT lands just as SIGTERM's handler went in (before run noted it): REFUSED, nothing enabled, and
+    # every handler put back, SIGTERM's too
+    bus = fake(1.0)
+    before = {s: signal.getsignal(s) for s in gripper_check.SIGNALS}
+    real, installed = signal.signal, []
+
+    def install(s, h):
+        old = real(s, h)
+        if isinstance(h, gripper_check._Interrupts):
+            installed.append(s)
+            if s == signal.SIGTERM:
+                raise KeyboardInterrupt
+        return old
+
+    monkeypatch.setattr(signal, "signal", install)
+    res, lines = go(bus)
+    assert installed == [signal.SIGINT, signal.SIGTERM]
+    assert res["verdict"] == "REFUSED" and "interrupted" in res["reason"] and bus.enable_calls == 0
+    assert {s: signal.getsignal(s) for s in gripper_check.SIGNALS} == before
+
+
+def test_a_late_sigint_as_the_handlers_come_out_leaves_none_of_them_behind(monkeypatch):
+    # one Ctrl-C press arriving as several: a SIGINT after its own handler is back raises (Python's handler), after
+    # the verdict; SIGINT's handler goes back last, so SIGTERM's and SIGHUP's are back by then
+    bus = fake(1.0)
+    before = {s: signal.getsignal(s) for s in gripper_check.SIGNALS}
+    real = signal.signal
+
+    def restore(s, h):
+        old = real(s, h)
+        if s == signal.SIGINT and not isinstance(h, gripper_check._Interrupts):
+            raise KeyboardInterrupt
+        return old
+
+    monkeypatch.setattr(signal, "signal", restore)
+    lines = []
+    clock = FakeClock()
+    with pytest.raises(KeyboardInterrupt):
+        run(CAL, [0.9, 1.0], pause=0.1, out=lines.append, bus=bus, clock=clock, sleep=clock.sleep)
+    assert lines[-1].startswith("gripper_check: PASS") and not bus.enabled
+    assert {s: signal.getsignal(s) for s in gripper_check.SIGNALS} == before
