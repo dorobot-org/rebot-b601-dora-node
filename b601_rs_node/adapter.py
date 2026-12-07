@@ -1,4 +1,4 @@
-"""B601Adapter: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.1.
+"""B601Adapter: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract (1.2: stamped outputs).
 
 ``SetpointAdapterCore`` (dora-moveit) decides; ``ArmController`` carries it out on the motors. The dora side (ports,
 status cadence, truth log) is the node's. With a gripper (motor 7) the contract's end effector is a gripper:
@@ -127,6 +127,9 @@ class B601Adapter:
         # for; None: fix a new one in the next cycle
         self._gripper_hold: Optional[float] = None
         self._gripper_key: Optional[tuple] = None
+        self._read_ns: Optional[int] = None  # the newest ``q_read_ns`` produced (never decreases)
+        self._read_unc = 0  # its uncertainty (ns)
+        self._q_unc: Optional[int] = None  # the uncertainty of the ``q_read_ns`` the last ``tick`` returned
 
     def start_gripper(self) -> None:
         """The end effector, after ``arm.start``: ``GripperCore`` at the opening measured then, with the configured
@@ -210,15 +213,35 @@ class B601Adapter:
 
     # ------------------------------------------------------------ control cycle
 
-    def tick(self, now: float) -> Optional[Tuple[JointState, ArmStatus]]:
-        """One control cycle if it is due (else ``None``): read, update the core, drive. Returns the state and
-        status to send."""
+    @property
+    def read_ns(self) -> Optional[int]:
+        """The read time of the newest measurement (the stamp of an ``arm_status``); None before the first
+        complete read."""
+        return self._read_ns
+
+    @property
+    def read_uncertainty_ns(self) -> int:
+        """The uncertainty of ``read_ns`` (0 before the first complete read)."""
+        return self._read_unc
+
+    @property
+    def q_read_uncertainty_ns(self) -> Optional[int]:
+        """The uncertainty of the ``q_read_ns`` the last ``tick`` returned (None with it)."""
+        return self._q_unc
+
+    def tick(self, now: float) -> Optional[Tuple[JointState, ArmStatus, Optional[int]]]:
+        """One control cycle if it is due (else ``None``): read, update the core, drive. Returns the state, the
+        status and ``q_read_ns`` (the stamp of the state: the oldest frame that makes up ``q``; None until every
+        motor has answered); its uncertainty is ``q_read_uncertainty_ns``."""
         if self._last_cycle is not None and now - self._last_cycle < self.gate:
             return None
         self._last_cycle = now
         fault = self._read_fault = self.arm.read(now)
         gripper_fault = self._gripper_read_fault = self.arm.gripper_fault
         q = self.arm.q.copy()
+        read_ns, self._q_unc = self.arm.q_read_ns, self.arm.q_read_uncertainty_ns
+        if read_ns is not None and (self._read_ns is None or read_ns >= self._read_ns):
+            self._read_ns, self._read_unc = read_ns, self._q_unc
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:
             self._hw_fault, self._keep = True, None
@@ -237,7 +260,7 @@ class B601Adapter:
         self._set_gripper(now)
         self.arm.drive(kind, target, now)
         state = JointState(self.wall(), {self.chain: ChainState(self.names, tuple(float(x) for x in q), None)})
-        return state, self.status(now)
+        return state, self.status(now), read_ns
 
     def _read_detail(self) -> str:
         """The last read's fault details in words: the arm's, the gripper's, or both (joined by ``"; "``)."""

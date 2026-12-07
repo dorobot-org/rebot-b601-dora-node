@@ -9,6 +9,15 @@ from typing import Dict, Optional, Tuple
 from b601_rs_node.console import say
 
 State = Tuple[float, float, float, bool]  # pos, vel, t_mos, fresh
+POLL_ROUNDS = 3  # MotorBridgeBus.poll: at most this many reads while frames keep coming in during the poll
+
+
+def _merge(a: Dict[int, tuple], b: Dict[int, tuple]) -> Dict[int, tuple]:
+    """Two StatusFrameCounter.drain() results as one: counts added, the later fault bits kept."""
+    out = dict(a)
+    for motor, (n, fault) in b.items():
+        out[motor] = (out.get(motor, (0, 0))[0] + n, fault)
+    return out
 
 GRIPPER = "gripper"  # the "joint" key of motor 7 in state(), send_mit() and request_all()
 
@@ -25,6 +34,13 @@ class MotorBridgeBus:
     motor holding still repeats frames exactly (bring-up P1: 50-90 % of answers), so "the state changed" is no
     test. A raw socket of our own (canwatch.StatusFrameCounter) counts each motor's status frames instead:
     fresh = at least one since the last poll. It is opened before the motors are enabled.
+
+    Counted and read together (contract 1.2 stamps): motorbridge decodes frames in ``poll_feedback_once`` and, by
+    default, in a background thread at any time. ``poll`` therefore counts, decodes and copies every motor's state,
+    then counts again; a frame that came in meanwhile is added to the count and the state copied again (at most
+    ``POLL_ROUNDS`` times). When the last count finds nothing new, the copied state of a fresh motor is the newest
+    frame counted; a frame that arrives later is neither read nor counted until the next poll. ``state`` returns
+    the copy.
     """
 
     def __init__(self, hw, counter=None, gripper: bool = False):
@@ -41,6 +57,7 @@ class MotorBridgeBus:
         if gripper:
             self._ids[GRIPPER] = hw.gripper.can_id
         self._answered: Dict[str, bool] = {}
+        self._states: Dict[str, object] = {}  # with the motors on: each motor's state as ``poll`` read it
 
     def open(self) -> None:
         import motorbridge
@@ -78,29 +95,49 @@ class MotorBridgeBus:
             self.ctrl.disable_all()
         self.enabled = False
 
-    def request_all(self) -> None:
+    def request(self, joint: str) -> bool:
+        """Ask one motor for a status frame. Motors off: send it a disable, which it answers (an answer is fresh
+        state, a timeout is not; the call waits for it); returns True: a request went out. Motors on: nothing is
+        sent, their MIT commands are the requests; returns False."""
         if self.enabled:
-            return
-        for joint, motor in self.motors.items():
-            try:
-                motor.disable()
-                self._answered[joint] = True
-            except self._mb.CallError:
-                self._answered[joint] = False
+            return False
+        try:
+            self.motors[joint].disable()
+            self._answered[joint] = True
+        except self._mb.CallError:
+            self._answered[joint] = False
+        return True
+
+    def request_all(self) -> None:
+        for joint in self.motors:
+            self.request(joint)
 
     def poll(self) -> None:
-        self.ctrl.poll_feedback_once()
-        if self.enabled:
-            self._frames = self._counter.drain()
+        if not self.enabled:
+            self.ctrl.poll_feedback_once()
+            return
+        frames = self._counter.drain()
+        for _ in range(POLL_ROUNDS):
+            self.ctrl.poll_feedback_once()
+            self._states = {joint: motor.get_state() for joint, motor in self.motors.items()}
+            more = self._counter.drain()
+            if not more:
+                break
+            frames = _merge(frames, more)
+        else:  # still frames coming in: read once more, so that no frame counted is newer than the state read
+            self.ctrl.poll_feedback_once()
+            self._states = {joint: motor.get_state() for joint, motor in self.motors.items()}
+        self._frames = frames
 
     def state(self, joint: str) -> Optional[State]:
-        st = self.motors[joint].get_state()
-        if st is None:
-            return None
         if self.enabled:
+            st = self._states.get(joint)
             fresh = self._frames.get(self._ids[joint], (0, 0))[0] > 0
         else:
+            st = self.motors[joint].get_state()
             fresh = self._answered.get(joint, False)
+        if st is None:
+            return None
         return st.pos, st.vel, st.t_mos, fresh
 
     def send_mit(self, joint: str, pos: float, vel: float, kp: float, kd: float, tau: float) -> None:
@@ -168,8 +205,13 @@ class FakeBus:
         self.enabled = False
         self.disable_calls += 1
 
+    def request(self, joint):
+        """Motors off: a status request, answered by the next poll (True); motors on: nothing (False)."""
+        return not self.enabled
+
     def request_all(self):
-        pass
+        for joint in self.pos:
+            self.request(joint)
 
     def poll(self):
         self._tick += 1

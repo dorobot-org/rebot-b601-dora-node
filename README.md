@@ -35,6 +35,20 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
 - Core from git (2026-12-05, dora-moveit `8af0f50` installed by `pyproject.toml`, no checkout; see
   [Core version](#core-version)): without hardware the 230 tests pass, the conformance check reaches **L2** again,
   L1 at arrival 0.04 passes, and so does the fake arm from the hard stops. Not yet run on the real arm with this core.
+- Contract 1.2 stamps (2026-12-06, on the fake bus only; needs a dora-moveit with contract 1.2, the pin below is
+  unchanged until it is merged): the node reports `contract: "1.2"`. `arm_joint_state` carries `seq`, `stamp_mono_ns`
+  (the frame time of the oldest motor feedback frame that makes up the positions; a stale motor keeps its old
+  time), `stamp_uncertainty_ns` (that frame's), `source_instance` and `boot_id`. A motor answers each request (an
+  MIT command; with the motors off, the read's disable) with one status frame, and a fresh frame is taken as the
+  answer to the motor's latest request: its frame time is the `CLOCK_MONOTONIC` ns just before that request went out
+  (the position is measured at or after it, so the stamp is never later than the reading), and its uncertainty runs
+  from there to the end of the poll that received it (about one control period with the motors on). This holds
+  while a motor answers before its next request (20 ms); a later answer would be stamped up to one period late. The
+  status frames are counted and the positions read in one step (count, read, count again until nothing new came
+  in), so a motor counted fresh is read from its newest frame. `arm_status` carries the same group stamped with the
+  newest such read time and its uncertainty, and `stop.stamp_mono_ns` at the first report of each stop id and state.
+  Stamps are taken only for a message that is sent. Until every motor has answered once, no joint state is
+  published and a status is stamped with the node's start time. Not run on the real arm.
 - Core 1.1 (2026-12-06, dora-moveit `20c51e6`: arm controller contract 1.1, arm_api 1.0): the node keeps contract
   1.1 without a gripper and reports `contract: "1.1"` (one test pinned "1.0"); without hardware the 230 tests pass,
   the conformance check reaches **L2** and L1 at arrival 0.04 passes. Neither the fake arm from the hard stops nor the

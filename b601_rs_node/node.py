@@ -1,4 +1,4 @@
-"""dora node: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.1
+"""dora node: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.2
 (docs/ARM_CONTROLLER_CONTRACT.md in dora-moveit). It sits behind dora-moveit's safety gate ``arm_gate``.
 
 Inputs:  tick (dora timer, the control cycle: 20 ms), joint_setpoint, stop, estop, release (contract messages from
@@ -53,6 +53,7 @@ from b601_rs_node.console import say
 from b601_rs_node.controller import ArmController
 from b601_rs_node.gripper import GRIPPER_START_TOL, GripperMotor
 from b601_rs_node.hwconfig import load_hw_config
+from dora_moveit.controller.source_stamps import SourceStamper
 
 REPO = Path(__file__).resolve().parents[1]
 STATUS_PERIOD_S = 0.1  # unchanged arm_status is re-sent this often: the contract's longest gap is 0.2 s
@@ -150,6 +151,12 @@ class ContractPorts:
                  wall: Callable[[], float] = time.time):
         self.adapter, self.send_output, self.truth = adapter, send_output, truth
         self.clock, self.wall = clock, wall
+        # contract 1.2: one stamper per process; stamps are taken only for a message that is sent. With an injected
+        # float clock the stamper's ns clock derives from it (deterministic tests)
+        self.mono_ns: Callable[[], int] = (time.monotonic_ns if clock is time.monotonic
+                                           else lambda: int(round(clock() * 1e9)))
+        self.stamper = SourceStamper(mono_ns=self.mono_ns)
+        self.start_ns = self.mono_ns()  # a status before the first complete read is stamped with this, no earlier
         self.last_status = None  # the last status sent, stamp 0 (and the gripper's position 0)
         self.last_status_t = -math.inf
         self._last_log = None
@@ -210,10 +217,13 @@ class ContractPorts:
         out = self.adapter.tick(now)
         if out is None:  # between control cycles
             return
-        state, _ = out
+        state, _, read_ns = out
+        if read_ns is None:  # not every motor has answered yet: q holds invented values, nothing is published
+            return  # (the core got the update; statuses still go out, so a fault is visible)
         gripper = self.adapter.arm.gripper
         self.truth.write(state.stamp, {c: s.position for c, s in state.chains.items()},
                          end_effector=None if gripper is None else gripper.opening)
+        state = self.stamper.stamp_state(state, read_ns, self.adapter.q_read_uncertainty_ns)
         self.send_output("arm_joint_state", encode(state))
 
     def send_status(self, now: float) -> None:
@@ -224,6 +234,12 @@ class ContractPorts:
         if key.end_effector is not None:  # the gripper's measured position alone is no change: sent every period
             key = dataclasses.replace(key, end_effector=dataclasses.replace(key.end_effector, position=0.0))
         if key != self.last_status or now - self.last_status_t >= STATUS_PERIOD_S - 1e-9:
+            # the newest measurement's read time: a status sent between ticks never runs ahead of it
+            read_ns = self.adapter.read_ns
+            if read_ns is None:
+                s = self.stamper.stamp_status(s, self.start_ns)
+            else:
+                s = self.stamper.stamp_status(s, read_ns, self.adapter.read_uncertainty_ns)
             self.send_output("arm_status", encode(s))
             if key != self.last_status:
                 self._log(s)
@@ -270,10 +286,12 @@ def main(node_factory=_dora_node, env=os.environ, clock=time.monotonic, wall=tim
         truth = TruthLog(Path(env["ARM_TRUTH_LOG"]) if env.get("ARM_TRUTH_LOG") else None)
         node = node_factory()
         ports = ContractPorts(adapter, node.send_output, truth, clock, wall)
+        if clock is not time.monotonic:  # a fake clock (tests): the frame times follow it too
+            arm.mono_ns = ports.mono_ns
         arm.start(enable=enable)
         adapter.start_gripper()  # GripperCore at the opening arm.start measured
         gripper = "" if arm.gripper is None else f", gripper (motor {arm.gripper.cfg.can_id})"
-        print(f"[b601_rs] arm controller contract 1.1, setpoint mode: {desc.name} chain {chain!r}{gripper}, motors "
+        print(f"[b601_rs] arm controller contract 1.2, setpoint mode: {desc.name} chain {chain!r}{gripper}, motors "
               f"{'ENABLED (holding)' if enable else 'NOT enabled (read only)'}", flush=True)
         for event in node:
             if not ports.handle(event):
