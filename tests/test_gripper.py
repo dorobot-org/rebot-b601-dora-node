@@ -1,0 +1,159 @@
+"""GripperMotor: motor 7 as a gripper (opening, ramp, lead bound, faults) on the fake bus."""
+
+import pytest
+
+from b601_rs_node.bus import GRIPPER, FakeBus
+from b601_rs_node.gripper import GripperMotor
+from test_motorbridge_bus import HW
+
+START = [0.0] * 6
+G = HW.gripper
+PERIOD = 1.0 / HW.control_hz
+
+
+def make(start=1.0, obj=None, **kw):
+    bus = FakeBus(HW, START, gripper_start=start, gripper_object=obj)
+    bus.enable_all()
+    grip = GripperMotor(bus, G, HW.max_temperature_c, HW.stale_feedback_ticks, HW.tracking_breach_ticks,
+                        period=PERIOD, **kw)
+    grip.measure()
+    return bus, grip
+
+
+def cycle(bus, grip, now):
+    """One control tick: the shared poll, measure, read, then one frame."""
+    bus.poll()
+    ok = grip.measure()
+    fault = grip.read(now)
+    grip.send(now)
+    return ok, fault
+
+
+def test_measure_converts_motor_rad_to_opening():
+    bus, grip = make(start=0.25)
+    assert grip.measure() is True
+    assert grip.opening == pytest.approx(0.25)
+    assert grip.raw_opening == pytest.approx(0.25)
+    bus.pos[GRIPPER] = G.to_motor(1.2)  # past open: reported clipped, raw kept for the fault checks
+    grip.measure()
+    assert grip.opening == 1.0 and grip.raw_opening == pytest.approx(1.2)
+    assert grip.mode == "none" and grip.cmd is None
+
+
+def test_send_before_any_setting_sends_nothing():
+    bus, grip = make()
+    grip.send(0.0)
+    assert bus.commands == []
+
+
+def test_move_ramps_at_max_speed():
+    bus, grip = make(start=1.0)
+    grip.move(0.0)
+    t = 0.0
+    for _ in range(25):  # 0.5 s of sends
+        t += PERIOD
+        cycle(bus, grip, t)
+    assert grip.cmd == pytest.approx(0.5, abs=G.max_speed * PERIOD + 1e-9)
+
+
+def test_ramp_time_step_is_clamped():
+    bus, grip = make(start=1.0)
+    grip.move(0.0)
+    grip.send(0.0)
+    grip.send(10.0)  # a stall: no jump of more than 2.5 periods
+    assert grip.cmd == pytest.approx(1.0 - G.max_speed * PERIOD * 3.5)  # one period, then at most 2.5
+
+
+def test_move_never_leads_by_more_than_max_lead():
+    bus, grip = make(start=1.0, obj=0.6)
+    grip.move(0.0)
+    t = 0.0
+    for _ in range(200):
+        t += PERIOD
+        cycle(bus, grip, t)
+    assert grip.opening == pytest.approx(0.6)
+    assert grip.cmd >= 0.6 - G.max_lead - 1e-9
+    assert grip.cmd == pytest.approx(0.6 - G.max_lead)
+
+
+def test_kp_follows_effort():
+    bus, grip = make(start=0.5)
+    for effort, kp in ((0.0, 3.0), (1.0, 12.0), (None, 7.5)):
+        grip.hold(0.5, effort)
+        grip.send(0.0)
+        pos, vel, got_kp, kd, tau = bus.last_gripper_frame()
+        assert got_kp == pytest.approx(kp) and kd == G.kd and vel == 0.0 and tau == 0.0
+        assert pos == pytest.approx(G.to_motor(0.5))
+    grip.move(0.0, 1.0)
+    assert grip.effort == 1.0
+
+
+def test_damp_sends_kp_zero():
+    bus, grip = make(start=0.5)
+    grip.hold(0.5)
+    grip.damp()
+    grip.send(0.0)
+    _pos, _vel, kp, kd, tau = bus.last_gripper_frame()
+    assert grip.mode == "damp" and kp == 0.0 and kd == G.kd and tau == 0.0
+
+
+def test_link_lost_after_stale_reads():
+    bus, grip = make()
+    grip.hold(1.0)
+    bus.freeze(GRIPPER)
+    results = [cycle(bus, grip, i * PERIOD)[1] for i in range(HW.stale_feedback_ticks)]
+    assert results[:-1] == [None] * (HW.stale_feedback_ticks - 1) and results[-1] == "link_lost"
+    assert "gripper" in grip.fault_detail
+
+
+def test_link_lost_when_motor_is_silent():
+    bus, grip = make()
+    bus.silent.add(GRIPPER)
+    ok, fault = cycle(bus, grip, 0.0)
+    assert ok is False and fault == "link_lost" and "gripper" in grip.fault_detail
+
+
+def test_over_temperature_names_the_gripper():
+    bus, grip = make()
+    bus.temps[GRIPPER] = HW.max_temperature_c + 1
+    grip.measure()
+    assert grip.read(0.0) == "over_temperature:gripper"
+    assert grip.temp_c == HW.max_temperature_c + 1 and "gripper" in grip.fault_detail
+
+
+def test_tracking_error_needs_breach_ticks():
+    bus, grip = make(start=1.0)
+    grip.hold(1.0)
+    cycle(bus, grip, 0.0)
+    bus.move_gripper_by_hand(0.6)  # 0.4 from the held command, above max_tracking_error 0.3
+    faults = []
+    for i in range(HW.tracking_breach_ticks):
+        grip.measure()
+        faults.append(grip.read(i * PERIOD))
+    assert faults[:-1] == [None] * (HW.tracking_breach_ticks - 1)
+    assert faults[-1] == "tracking_error:gripper" and "gripper" in grip.fault_detail
+
+
+def test_tracking_breach_resets_and_is_not_checked_while_damping():
+    bus, grip = make(start=1.0)
+    grip.hold(1.0)
+    bus.move_gripper_by_hand(0.6)
+    for _ in range(HW.tracking_breach_ticks - 1):
+        grip.measure()
+        assert grip.read(0.0) is None
+    bus.move_gripper_by_hand(1.0)
+    grip.measure()
+    assert grip.read(0.0) is None
+    bus.move_gripper_by_hand(0.6)
+    grip.damp()
+    for _ in range(HW.tracking_breach_ticks + 2):
+        grip.measure()
+        assert grip.read(0.0) is None
+
+
+def test_move_starts_from_the_measured_opening_not_a_held_command():
+    bus, grip = make(start=0.5)
+    grip.hold(0.45)  # a squeeze past the contact position
+    grip.move(1.0)
+    grip.send(0.0)
+    assert grip.cmd == pytest.approx(0.5 + G.max_speed * PERIOD)

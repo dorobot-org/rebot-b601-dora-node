@@ -1,0 +1,117 @@
+"""Motor 7 as a gripper: the hardware layer under dora-moveit's GripperCore.
+
+Opening is the contract's gripper position: 1 fully open, 0 closed (``GripperCfg`` maps it to motor rad).
+
+- ``measure()`` reads the bus state after the shared poll (``opening``, ``raw_opening``, ``temp_c``);
+  ``read(now)`` judges it like the arm's ``ArmController.read``: ``"link_lost"`` (missing, or not fresh for
+  ``stale_feedback_ticks`` measures in a row), ``"over_temperature:gripper"``, ``"tracking_error:gripper"``
+  (command and measurement further apart than ``max_tracking_error`` for ``tracking_breach_ticks`` reads in a
+  row, checked only while ``hold`` or ``move``), else ``None``.
+- ``hold``/``move``/``damp`` set what ``send`` sends (one MIT frame per call; mode ``"none"``: nothing).
+  ``hold`` commands the opening given. ``move`` ramps the command toward the target at ``max_speed`` per second
+  of measured time since the last ``send`` (the step clamped to ``MAX_DT_PERIODS`` periods, as the arm's
+  ``drive``), and never more than ``max_lead`` ahead of the measured opening in the direction of travel: that
+  bounds the closing force on an object (kp * lead). A ``move`` that follows anything but a ``move`` starts from
+  the measured opening, not from an earlier (squeezed) command. ``damp`` is kp 0, kd ``cfg.kd``.
+"""
+
+from typing import Optional
+
+from b601_rs_node.bus import GRIPPER
+from b601_rs_node.controller import MAX_DT_PERIODS
+
+
+class GripperMotor:
+    def __init__(self, bus, cfg, max_temperature_c: float, stale_feedback_ticks: int,
+                 tracking_breach_ticks: int, period: float = 0.02):
+        """``period``: the control period (1 / HwConfig.control_hz) the time step is clamped by."""
+        self.bus = bus
+        self.cfg = cfg
+        self.max_temperature_c = max_temperature_c
+        self.stale_feedback_ticks = stale_feedback_ticks
+        self.tracking_breach_ticks = tracking_breach_ticks
+        self.period = period
+        self.opening = 0.0  # last measured opening, clipped to [0, 1] (what is reported)
+        self.raw_opening = 0.0  # unclipped (fault checks)
+        self.temp_c = 0.0
+        self.cmd: Optional[float] = None  # opening last commanded
+        self.effort: Optional[float] = None  # None: cfg.default_effort
+        self.mode = "none"  # "hold" | "move" | "damp" | "none"
+        self.fault_detail: Optional[str] = None
+        self._target = 0.0  # the move's target
+        self._missing = True
+        self._stale = 0
+        self._breach = 0
+        self._t_send: Optional[float] = None
+
+    # ---------------------------------------------------------------- reading
+    def measure(self) -> bool:
+        """Read the bus state (after the shared poll). False: the motor is missing."""
+        st = self.bus.state(GRIPPER)
+        self._missing = st is None
+        if st is None:
+            self._stale += 1
+            return False
+        pos, _vel, t_mos, fresh = st
+        self._stale = 0 if fresh else self._stale + 1
+        self.raw_opening = self.cfg.to_opening(pos)
+        self.opening = min(max(self.raw_opening, 0.0), 1.0)
+        self.temp_c = t_mos
+        return True
+
+    def read(self, now: float) -> Optional[str]:
+        """Judge the last ``measure`` (see the module docstring). ``None``: all well."""
+        if self._missing or self._stale >= self.stale_feedback_ticks:
+            self.fault_detail = ("no feedback from gripper" if self._missing else
+                                 f"no fresh feedback from gripper for {self.stale_feedback_ticks} reads")
+            return "link_lost"
+        if self.temp_c > self.max_temperature_c:
+            self.fault_detail = f"gripper {self.temp_c:.1f} C (above {self.max_temperature_c} C)"
+            return "over_temperature:gripper"
+        if self.mode in ("hold", "move") and self.cmd is not None:
+            err = abs(self.cmd - self.raw_opening)
+            self._breach = self._breach + 1 if err > self.cfg.max_tracking_error else 0
+            if self._breach >= self.tracking_breach_ticks:
+                self.fault_detail = f"gripper tracking error {err:.3f} opening for {self._breach} reads"
+                return "tracking_error:gripper"
+        else:
+            self._breach = 0
+        return None
+
+    # ---------------------------------------------------------------- settings
+    def hold(self, opening: float, effort: Optional[float] = None) -> None:
+        self.mode, self.cmd, self.effort = "hold", opening, effort
+
+    def move(self, opening: float, effort: Optional[float] = None) -> None:
+        if self.mode != "move":
+            self.cmd = self.opening  # the ramp starts from where the gripper is
+        self.mode, self._target, self.effort = "move", min(max(opening, 0.0), 1.0), effort
+
+    def damp(self) -> None:
+        self.mode = "damp"
+
+    # ---------------------------------------------------------------- sending
+    def send(self, now: float) -> None:
+        """One MIT frame for the current setting (nothing in mode ``none``)."""
+        dt = self.period if self._t_send is None else min(max(now - self._t_send, 0.0),
+                                                          MAX_DT_PERIODS * self.period)
+        self._t_send = now
+        cfg = self.cfg
+        if self.mode == "none":
+            return
+        if self.mode == "damp":
+            self.bus.send_mit(GRIPPER, cfg.to_motor(self.opening), 0.0, 0.0, cfg.kd, 0.0)
+            return
+        if self.mode == "move":
+            step = cfg.max_speed * dt
+            cmd = self._target if self.cmd is None else self.cmd
+            cmd += min(max(self._target - cmd, -step), step)
+            lo, hi = self.opening - cfg.max_lead, self.opening + cfg.max_lead
+            if self._target >= self.opening:  # opening: the command leads upward
+                cmd = min(cmd, hi)
+            else:
+                cmd = max(cmd, lo)
+            self.cmd = cmd
+        effort = cfg.default_effort if self.effort is None else self.effort
+        kp = cfg.kp_min + (cfg.kp_max - cfg.kp_min) * effort
+        self.bus.send_mit(GRIPPER, cfg.to_motor(self.cmd), 0.0, kp, cfg.kd, 0.0)
