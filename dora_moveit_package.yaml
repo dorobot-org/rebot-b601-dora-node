@@ -8,8 +8,8 @@ manifest_version: "1.2"
 package: rebot-b601-rs-dora-node
 requires:
   arm_description: ">=1.0,<2"          # arms/b601_rs.arm.yaml uses the optional joint axis (in 1.0)
-  port_types: ">=2.2,<3"               # 2.2: the end_effector port and arm_status.end_effector (2.0: arm_joint_state, joint_setpoint, ...)
-  arm_controller_contract: ">=1.1,<2"  # nodes/b601_rs.py is a setpoint-mode adapter behind dora-moveit's arm_gate; 1.1: end_effector
+  port_types: ">=2.3,<3"               # 2.3: the source stamps' notes; 2.2: the end_effector port and arm_status.end_effector
+  arm_controller_contract: ">=1.2,<2"  # nodes/b601_rs.py is a setpoint-mode adapter behind dora-moveit's arm_gate; 1.2: it stamps its outputs (a 1.1 core refuses them); 1.1: end_effector
   package_manifest: ">=1.2,<2"         # 1.2: the adapter's end_effector declaration
 verified:
   # the record below is from the old ports (joint_commands / joint_positions, before contract v1)
@@ -67,6 +67,18 @@ verified:
       estop refuses go(), release, clean shutdown). real B601-RS on the rendered flows (2026-12-04, master
       c3190f6): read PASS; small moves 5/5; full moves 5/5 within 0.0119 rad and the stop / estop / release
       probe PASS
+    report: README.md#conformance-check-l0-l2-manifest-11
+  # manifest 1.2 (the gripper on b601_rs_fake) with contract 1.2 stamps, on the merged core (PR #22 and #23).
+  # package_commit: the node code that ran (the commit after it changes only the pin, tests, README and this file)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: aaa8af1}   # master
+    package_commit: 4882c23
+    date: 2026-12-07
+    levels: >-
+      dora-moveit-check check --level 2, contract defaults, no --set: L2 (L0 all nine PASS; L1 PASS on b601_rs_fake
+      with its gripper: every A check, E1-E4 and A9.source_stamps PASS; L2 on b601_rs_sim all six PASS, reach incl.
+      ready within 0.0000 rad); dora-moveit-check arm-exec on b601_rs_fake, synthetic TTLs: 14/14 PASS (plan_only
+      and move_measured on ready, gripper close measured from a stamped arm_status); 438 unit tests; fake bus and
+      simulation only, real arm: pending (stamps, arm-exec/2, gripper P9-P12)
     report: README.md#conformance-check-l0-l2-manifest-11
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}

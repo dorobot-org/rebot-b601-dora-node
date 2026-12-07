@@ -18,6 +18,12 @@ CORE = ("arm_gate", "planning_scene", "planner", "ik_solver", "trajectory_execut
 ARM_INPUTS = {"tick", "joint_setpoint", "stop", "estop", "release"}
 
 
+def arm_stream(port):
+    """How the core renders an app's input from the arm's ``port`` (since dora-moveit aaa8af1): a queue of 100, as
+    arm-exec/2 seq-checks these streams and dora's default queue of 10 would drop messages, read as gaps."""
+    return {"source": f"arm/{port}", "queue_size": 100}
+
+
 def load(name, tmp_path, set=None):
     """The preset ``name`` rendered in memory (nothing is written): node id -> node. ``set``: merged with the
     preset's own ``set``, as ``render.py --flow NAME --set K=V`` does."""
@@ -71,7 +77,7 @@ def test_gate_between_executor_and_arm(name, tmp_path):
     assert env(nodes["planner"])["PLANNER_TYPE"] == "simple"
     app = nodes["app"]
     assert app["args"] == str(REPO / "apps" / "joint_moves.py")
-    assert app["inputs"]["arm_joint_state"] == "arm/arm_joint_state"
+    assert app["inputs"]["arm_joint_state"] == arm_stream("arm_joint_state")
     assert app["inputs"]["gate_status"] == "arm_gate/gate_status"
     assert {"stop_request", "estop_request", "release_request"} <= set(app["outputs"])
     assert env(app)["APP_PROBE"] == "0"  # the probe is never on by default, and written: the shell's cannot turn it on
@@ -142,7 +148,8 @@ def test_read_only_flow_never_powers_the_motors(tmp_path, monkeypatch):
     assert arm["inputs"] == {"tick": "dora/timer/millis/20"}  # nothing can send it a setpoint
     printer = nodes["app"]
     assert printer["args"] == str(REPO / "apps" / "print_state.py")
-    assert printer["inputs"] == {"arm_joint_state": "arm/arm_joint_state", "arm_status": "arm/arm_status"}
+    assert printer["inputs"] == {"arm_joint_state": arm_stream("arm_joint_state"),
+                                 "arm_status": arm_stream("arm_status")}
     assert not printer.get("outputs")
 
 

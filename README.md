@@ -2,14 +2,14 @@
 
 The reBot **B601-RS** arm (six RobStride motors on CAN, and a seventh for the gripper) as a
 [dora-moveit](https://github.com/dora-rs/dora-moveit) robot package: its arm description, a dora node that drives the
-real arm as an adapter of dora-moveit's arm controller contract 1.1 (the gripper as its end effector: on the fake arm
+real arm as an adapter of dora-moveit's arm controller contract 1.2 (stamped outputs; the gripper as its end effector: on the fake arm
 now, on the real arm from bring-up [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm)), a MuJoCo model
 built from the vendor URDF, and the declarations (package manifest 1.2) from which dora-moveit's renderer builds the
 dataflows that run dora-moveit's own nodes against each of them. dora-moveit itself is not changed.
 
 | | |
 |---|---|
-| Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml) (manifest 1.2): needs `arm_description >=1.0,<2`, `port_types >=2.2,<3`, `arm_controller_contract >=1.1,<2`, `package_manifest >=1.2,<2`; declares the adapters, apps and flows below |
+| Package manifest | [`dora_moveit_package.yaml`](dora_moveit_package.yaml) (manifest 1.2): needs `arm_description >=1.0,<2`, `port_types >=2.3,<3`, `arm_controller_contract >=1.2,<2`, `package_manifest >=1.2,<2`; declares the adapters, apps and flows below |
 | Arm description | [`arms/b601_rs.arm.yaml`](arms/b601_rs.arm.yaml), generated from the vendor URDF; named poses `home` and `ready` (the start pose for relative moves, see [arm_api](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)) |
 | Hardware config | [`config/b601_rs.hw.yaml`](config/b601_rs.hw.yaml): CAN channel, motor IDs and models, MIT gains, joint directions, fault thresholds; the gripper (motor 7): its open and closed motor positions, gains and force bounds (`calibrated: false` until P9) |
 | Node | [`b601_rs_node/`](b601_rs_node/), started by [`nodes/b601_rs.py`](nodes/b601_rs.py): a setpoint-mode adapter behind dora-moveit's safety gate `arm_gate`; with `B601_GRIPPER=1` it drives the gripper as the contract's end effector ([The gripper](#the-gripper)) |
@@ -35,8 +35,8 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
 - Core from git (2026-12-05, dora-moveit `8af0f50` installed by `pyproject.toml`, no checkout; see
   [Core version](#core-version)): without hardware the 230 tests pass, the conformance check reaches **L2** again,
   L1 at arrival 0.04 passes, and so does the fake arm from the hard stops. Not yet run on the real arm with this core.
-- Contract 1.2 stamps (2026-12-06, on the fake bus only; needs a dora-moveit with contract 1.2, the pin below is
-  unchanged until it is merged): the node reports `contract: "1.2"`. `arm_joint_state` carries `seq`, `stamp_mono_ns`
+- Contract 1.2 stamps (2026-12-06, on the fake bus only; contract 1.2 is in dora-moveit since `15402df`, the pin is
+  `aaa8af1`, see below): the node reports `contract: "1.2"`. `arm_joint_state` carries `seq`, `stamp_mono_ns`
   (the frame time of the oldest motor feedback frame that makes up the positions; a stale motor keeps its old
   time), `stamp_uncertainty_ns` (that frame's), `source_instance` and `boot_id`. A motor answers each request (an
   MIT command; with the motors off, the read's disable) with one status frame, and a fresh frame is taken as the
@@ -46,7 +46,8 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   while a motor answers before its next request (20 ms); a later answer would be stamped up to one period late. The
   status frames are counted and the positions read in one step (count, read, count again until nothing new came
   in), so a motor counted fresh is read from its newest frame. `arm_status` carries the same group stamped with the
-  newest such read time and its uncertainty, and `stop.stamp_mono_ns` at the first report of each stop id and state.
+  newest such read time and its uncertainty (with the gripper: motor 7's frame time, taken the same way: when
+  `end_effector.position` was read), and `stop.stamp_mono_ns` at the first report of each stop id and state.
   Stamps are taken only for a message that is sent. Until every motor has answered once, no joint state is
   published and a status is stamped with the node's start time. Not run on the real arm.
 - Core 1.1 (2026-12-06, dora-moveit `20c51e6`: arm controller contract 1.1, arm_api 1.0): the node keeps contract
@@ -66,6 +67,14 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   demo did not give the expected result: [results](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). On the
   real arm the gripper stays off (`B601_GRIPPER: "0"` pinned) until bring-up
   [P9](#p9-p12-the-gripper-and-the-command-flow-on-the-real-arm).
+- Contract 1.2 with the gripper (2026-12-07, dora-moveit `aaa8af1`, the pin; the gripper and ready-pose work merged
+  with the contract 1.2 stamps): with the gripper, `arm_status` is stamped with motor 7's frame time (when
+  `end_effector.position` was read), `arm_joint_state` with the joints'. Without hardware the 438 tests pass,
+  `dora-moveit-check check --level 2` reaches **L2** (L1 on the fake arm with E1-E4 and `A9.source_stamps` PASS, L2
+  6/6 in MuJoCo; [Conformance check](#conformance-check-l0-l2-manifest-11)), and `dora-moveit-check arm-exec`
+  (arm-exec/2 through `builtin:arm_command` on the fake arm and its gripper, synthetic TTLs) passes 14/14: `plan_only`
+  and `move_measured` on `ready`, the gripper's close measured from a stamped `arm_status`. The real arm has run none
+  of this: the stamps, arm-exec/2 and the gripper (P9-P12) each wait for a powered step.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -114,15 +123,20 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 
 `pyproject.toml` installs dora-moveit (a dependency of the node) and dora-mujoco (the `dev` extra: the simulation
 flow, L1 in simulation and L2) from [dora-rs/dora-moveit](https://github.com/dora-rs/dora-moveit) at commit
-`20c51e68f89b29a6400ee54535d83215085813ad`. That commit has everything this package uses: arm controller contract 1.1
-with its end effector (`GripperCore`; the node reports `contract: "1.1"`, and `end_effector` in `arm_status` only with
-`B601_GRIPPER=1`), port types 2.2, package manifest 1.2 and its renderer (`dora-moveit-render`), arm_api 1.0 (the
-`builtin:arm_command` app and the `dora-moveit-arm` CLI), the conformance checks (`dora-moveit-check`), and the L1
-runner (`python -m dora_moveit.conformance.arm_l1.run`) with `--end-effector gripper`, `--confirm-each`, its
-graceful stop of the adapter on Ctrl-C, SIGTERM or SIGHUP, and exactly one SIGINT to `dora run` even when the runner
-itself is killed (see [Residual risks](#residual-risks-and-operating-notes)). To move to a newer core, change the
-commit in both lines of `pyproject.toml` and in this section, run `pip install -e ".[dev]"` again, and re-run the
-tests and the fake-arm checks before any real-arm step.
+`aaa8af1042008908ca342a4d3daf069e1e9f50fd` (master after PR #22, contract 1.2, and PR #23, arm-exec/2). That commit has
+everything this package uses: arm controller contract 1.2 with its source stamps (`SourceStamper`; the node reports
+`contract: "1.2"`) and contract 1.1's end effector (`GripperCore`; `end_effector` in `arm_status` only with
+`B601_GRIPPER=1`), port types 2.3, package manifest 1.2 and its renderer (`dora-moveit-render`; an app reads the arm's
+streams with a queue of 100), arm_api 1.0 (the `builtin:arm_command` app and the `dora-moveit-arm` CLI) and arm-exec/2
+(`builtin:arm_command` in managed mode), the conformance checks (`dora-moveit-check`, with `A9.source_stamps` and
+`dora-moveit-check arm-exec`), and the L1 runner (`python -m dora_moveit.conformance.arm_l1.run`) with
+`--end-effector gripper`, `--confirm-each`, its graceful stop of the adapter on Ctrl-C, SIGTERM or SIGHUP, and exactly
+one SIGINT to `dora run` even when the runner itself is killed (see
+[Residual risks](#residual-risks-and-operating-notes)). `dora-moveit-check` runs L1 (on the fake adapter only) with a
+lossless probe; the runner's own `--lossless-probe` is off by default and refused together with `--confirm-each`: a
+stalled probe could then hold the adapter's `send_output`, so it is never used on the real arm. To move to a newer
+core, change the commit in both lines of `pyproject.toml` and in this section, run `pip install -e ".[dev]"` again,
+and re-run the tests and the fake-arm checks before any real-arm step.
 
 To try a dora-moveit checkout instead, install it over the pinned one
 (`pip install -e <checkout>/dora_moveit -e <checkout>/dora-mujoco`). Each `render.json` and each `dora-moveit-check`
@@ -554,6 +568,18 @@ commit `51c3617`, so the report records the parent `58add04`), defaults, `--leve
 `b601_rs_fake`, now with its gripper: **L1 PASS**, every A check as in the first row and E1-E4 PASS (E1's close
 `reached` at +1.02 s). L2 on `b601_rs_sim`: all six PASS (stop confirmed in 0.04 s, then 0.0001 rad; dataflow exit
 0, 19 s).
+
+Re-run 2026-12-07 with contract 1.2 and the gripper (dora-moveit installed from git at `aaa8af1`,
+`core_commit_source: direct_url`; node code `4882c23`, run on the pin change before its commit), dora 1.1.0, no
+hardware, every command inside a network namespace with loopback only, `B601_BUS=fake`. Defaults, `--level 2`:
+**L2**. L0 all nine PASS (manifest 1.2, requires contract >=1.2 and port types >=2.3 satisfied; 18 pinned variables
+written in the five flows; `static.core_untouched` PASS). L1 on `b601_rs_fake` with its gripper: **L1 PASS**, every A
+check as in the first row, E1-E4 PASS (E1's close `reached` at +1.02 s) and `A9.source_stamps` PASS (12 scenarios:
+1227 `arm_joint_state` and 254 `arm_status` stamped, `seq` +1, stamps never backwards, one source instance, this
+host's boot id). L2 on `b601_rs_sim`: all six PASS (reach includes `ready`, largest error 0.0000 rad; stop confirmed in
+0.04 s, then 0.0000 rad; dataflow exit 0). `dora-moveit-check arm-exec --port 19990 --operator-port 19988
+--health-ttl-ns 1000000000 --lease-ttl-ns 2000000000` (adapter `b601_rs_fake`): 14/14 PASS, `dora run` ended by one
+interrupt, exit 0, no traceback.
 
 Render ids depend on the absolute paths and the interpreter of the machine that renders, so they identify these
 runs, not a flow in general (`render.json` next to each `.gen.yml`).
