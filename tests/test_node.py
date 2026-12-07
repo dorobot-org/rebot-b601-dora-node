@@ -190,6 +190,12 @@ def outputs(node, port, decode):
     return [(t, decode(v)) for t, p, v in node.sent if p == port]
 
 
+def test_status_reports_contract_1_2(monkeypatch):
+    node, _ = run_node(monkeypatch, [tick(), tick()])
+    statuses = outputs(node, "arm_status", decode_status)
+    assert statuses and all(s.contract == "1.2" for _, s in statuses)
+
+
 def test_node_speaks_the_contract(monkeypatch, tmp_path):
     target = [0.3, 0.2, 0.1, 0.0, 0.0, 0.0]
     events = [tick() for _ in range(5)]
@@ -208,7 +214,7 @@ def test_node_speaks_the_contract(monkeypatch, tmp_path):
     last = states[-1][1].chains[CHAIN]
     assert last.names == NAMES and last.velocity is None
     assert list(last.position) == pytest.approx(target, abs=1e-6)
-    assert all(s.contract == "1.1" and s.mode == "setpoint" and s.enabled for _, s in statuses)
+    assert all(s.contract == "1.2" and s.mode == "setpoint" and s.enabled for _, s in statuses)
     assert any(s.estop is not None and s.estop.reason == "op" for _, s in statuses)
     final = statuses[-1][1]
     assert final.estop is None and final.release.id == "r1" and final.release.state == "done"
@@ -450,3 +456,79 @@ def test_an_error_in_the_event_loop_does_not_lower(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "lowering the arm" not in captured.out
     assert "arm not at rest on its stops" in captured.err
+
+
+# ---------------------------------------------------------------- contract 1.2 stamps on ContractPorts
+
+def _ports(enabled=False):
+    """ContractPorts on the fake arm; the arm's frame times and the stamper's clock come from one fake clock."""
+    from b601_rs_node.adapter import B601Adapter, make_core
+    from b601_rs_node.node import ContractPorts, load_description
+    from dora_moveit.controller.truth import TruthLog
+
+    clock = FakeClock(100.0)
+    desc = load_description({})
+    arm, _ = build_controller({"B601_BUS": "fake"}, desc)
+    arm.mono_ns = lambda: int(round(clock() * 1e9))
+    adapter = B601Adapter(arm, make_core(desc), desc.chains[0].name, enabled, wall=clock)
+    sent = []
+    ports = ContractPorts(adapter, lambda port, value, metadata=None: sent.append((port, value)), TruthLog(None),
+                          clock, clock)
+    arm.start(enable=enabled)
+    return ports, clock, sent
+
+
+def _sent(sent, port, decode):
+    return [decode(v) for p, v in sent if p == port]
+
+
+def test_states_and_statuses_are_stamped_with_their_own_seq():
+    ports, clock, sent = _ports()
+    for _ in range(4):
+        clock.sleep(TICK_S)
+        ports.handle(tick())
+    states = _sent(sent, "arm_joint_state", decode_state)
+    statuses = _sent(sent, "arm_status", decode_status)
+    assert [s.source.seq for s in states] == [1, 2, 3, 4]
+    assert [s.source.seq for s in statuses] == list(range(1, len(statuses) + 1))
+    assert states[0].source.stamp_mono_ns == int(round(100.02 * 1e9))
+    assert len({s.source.source_instance for s in states + statuses}) == 1
+
+
+def test_unsent_status_takes_no_seq():
+    ports, clock, sent = _ports()
+    clock.sleep(TICK_S)
+    ports.handle(tick())
+    n = len(_sent(sent, "arm_status", decode_status))
+    ports.send_status(clock())  # unchanged, period not elapsed: built, not sent
+    ports.send_status(clock())
+    assert len(_sent(sent, "arm_status", decode_status)) == n
+    clock.sleep(0.2)
+    ports.send_status(clock())
+    seqs = [s.source.seq for s in _sent(sent, "arm_status", decode_status)]
+    assert seqs == list(range(1, n + 2))
+
+
+def test_status_between_cycles_keeps_read_stamp():
+    ports, clock, sent = _ports()
+    clock.sleep(TICK_S)
+    ports.handle(tick())
+    read = _sent(sent, "arm_joint_state", decode_state)[-1].source.stamp_mono_ns
+    clock.sleep(0.005)  # a stop arrives between control cycles
+    ports.handle(request("stop", encode_request("s1")))
+    last = _sent(sent, "arm_status", decode_status)[-1]
+    assert last.stop is not None and last.stop.id == "s1"
+    assert last.source.stamp_mono_ns == read  # never ahead of the measurement
+    assert last.stop.stamp_mono_ns == int(round(clock() * 1e9)) > read
+    seqs = [s.source.seq for s in _sent(sent, "arm_status", decode_status)]
+    assert seqs == list(range(1, len(seqs) + 1))
+
+
+def test_status_before_the_first_read_is_stamped_with_the_start():
+    ports, clock, sent = _ports()
+    assert ports.adapter.read_ns is None  # no control cycle yet
+    start = ports.start_ns
+    clock.sleep(0.01)
+    ports.handle(request("stop", encode_request("s0")))
+    first = _sent(sent, "arm_status", decode_status)[0]
+    assert first.source.stamp_mono_ns == start

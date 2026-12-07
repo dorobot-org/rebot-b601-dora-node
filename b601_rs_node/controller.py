@@ -66,11 +66,13 @@ EXIT_LINES = {
 
 class ArmController:
     def __init__(self, bus, hw, lower, upper, max_velocity, max_acceleration=None, gravity=None,
-                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 mono_ns: Callable[[], int] = time.monotonic_ns):
         """gravity: q (joint space) -> gravity torque (joint space), sent as feedforward while holding; None: none.
 
         max_acceleration: per joint (rad/s^2), an entry None (or the whole argument None): velocity / FULL_SPEED_S.
         clock, sleep: for ``exit_damp`` only (``read`` and ``drive`` are given ``now``).
+        mono_ns: CLOCK_MONOTONIC ns, the frame times of the motors' feedback (``q_read_ns``).
         """
         self.bus, self.hw = bus, hw
         self.gravity = gravity
@@ -105,6 +107,8 @@ class ArmController:
         self._mode = "none"  # the last kind driven
         self._t_drive: Optional[float] = None
         self._stale = np.zeros(n, dtype=int)
+        self.mono_ns = mono_ns
+        self._frame_ns: list = [None] * n  # per motor: ns of its newest fresh feedback frame (None: none yet)
         self._breach = 0
         self.exit_error: Optional[BaseException] = None  # the first bus error while damping on exit
         self._ff_on = False  # the gravity feedforward has been started (first track, or start_feedforward)
@@ -123,10 +127,20 @@ class ArmController:
                 continue
             pos, vel, t_mos, fresh = st
             self._stale[i] = 0 if fresh else self._stale[i] + 1
+            if fresh:  # a stale reading keeps its old frame time: its position is never stamped as fresh
+                self._frame_ns[i] = self.mono_ns()
             self.q[i] = m.to_joint(pos)
             self.qd[i] = m.direction * vel
             self.temps[i] = t_mos
         return missing
+
+    @property
+    def q_read_ns(self) -> Optional[int]:
+        """CLOCK_MONOTONIC ns of the oldest feedback frame that makes up ``q`` (contract 1.2 ``arm_joint_state``
+        stamp); None until every motor has given a fresh frame at least once."""
+        if any(t is None for t in self._frame_ns):
+            return None
+        return min(self._frame_ns)
 
     def read(self, now: float) -> Optional[str]:
         """Read once. Returns the hardware fault (see the module docstring) or None; ``q`` and ``temps`` updated."""

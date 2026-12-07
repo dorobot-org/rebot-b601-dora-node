@@ -134,7 +134,7 @@ def test_tracking_reaches_the_target_and_stops_there():
 
 def test_velocity_reported_null():
     bus, arm, ad, clock = make()
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     state = js.chains[CHAIN]
     assert state.velocity is None
     assert state.names == NAMES
@@ -149,7 +149,7 @@ def test_hold_below_lower_limit_is_not_a_fault():
     start = (0.0, -0.022, -0.022, 0.0, 0.0, 0.0)
     bus, arm, ad, clock = make(start=start)
     for _ in range(10):
-        js, status = ad.tick(clock())
+        js, status, _ = ad.tick(clock())
         clock.sleep(PERIOD)
         assert status.fault is None and status.estop is None
         assert last_cmd(bus) == pytest.approx(start)
@@ -163,11 +163,11 @@ def test_first_setpoint_far_from_measured_is_followed_at_the_description_speed()
     ad.tick(clock())
     clock.sleep(PERIOD)
     target = [0.0, 0.2, 0.3, 0.0, 0.0, 0.0]
-    js, status = cycles(ad, clock, 0.2, setpoint=target)
+    js, status, _ = cycles(ad, clock, 0.2, setpoint=target)
     assert status.fault is None and status.estop is None
     moved = 0.5 - last_cmd(bus)[0]
     assert 0.0 < moved <= 0.5 * AMAX[0] * (0.2 + PERIOD) ** 2  # from rest: a t^2 / 2 (+ one discrete step)
-    js, status = cycles(ad, clock, 2.0, setpoint=target)
+    js, status, _ = cycles(ad, clock, 2.0, setpoint=target)
     assert last_cmd(bus) == pytest.approx(target, abs=1e-6)
 
 
@@ -180,7 +180,7 @@ def test_first_setpoint_after_release_is_followed():
     cycles(ad, clock, 0.1)
     ad.on_release("r1", clock())
     step = [0.1, 0.3, 0.4, 0.1, 0.1, 0.1]
-    js, status = cycles(ad, clock, 1.0, setpoint=step)
+    js, status, _ = cycles(ad, clock, 1.0, setpoint=step)
     assert status.fault is None and status.estop is None
     assert last_cmd(bus) == pytest.approx(step, abs=1e-6)
 
@@ -190,7 +190,7 @@ def test_first_setpoint_outside_limits_is_refused_for_the_limits():
     ad.tick(clock())
     clock.sleep(PERIOD)
     ad.on_setpoint(sp([0.0, -0.5, 0.3, 0.0, 0.0, 0.0]), clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "setpoint_refused:limits" and status.estop is None
     assert last_cmd(bus) == pytest.approx(START)
 
@@ -200,10 +200,10 @@ def test_setpoint_outside_limits_refused_and_holds():
     bus, arm, ad, clock = make()
     cycles(ad, clock, 0.1, setpoint=START)
     ad.on_setpoint(sp([0.0, -0.5, 0.3, 0.0, 0.0, 0.0], seq=5), clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "setpoint_refused:limits" and status.estop is None
     assert last_cmd(bus) == pytest.approx(START)
-    js, status = cycles(ad, clock, 0.1, setpoint=START)  # the next valid setpoint clears it
+    js, status, _ = cycles(ad, clock, 0.1, setpoint=START)  # the next valid setpoint clears it
     assert status.fault is None
 
 
@@ -212,7 +212,7 @@ def test_setpoint_with_wrong_joints_refused():
     cycles(ad, clock, 0.1, setpoint=START)
     bad = Setpoint(7, 0.5, {CHAIN: ChainTarget(NAMES[:5], START[:5])})
     ad.on_setpoint(bad, clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "setpoint_refused:names"
     assert last_cmd(bus) == pytest.approx(START)
 
@@ -221,7 +221,7 @@ def test_setpoint_just_below_limit_refused_by_core():
     # within limit_tolerance below a limit: the contract's core refuses it (the clip stays in drive("track"))
     bus, arm, ad, clock = make(start=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
     ad.on_setpoint(sp([0.0, -0.01, 0.0, 0.0, 0.0, 0.0]), clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "setpoint_refused:limits"
 
 
@@ -249,9 +249,9 @@ def test_stop_holds_and_confirms():
     cycles(ad, clock, 0.4, setpoint=target)
     at_stop = arm.q.copy()  # measured at the last cycle before the stop
     ad.on_stop("s1", clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert (status.stop.id, status.stop.state) == ("s1", "issued")
-    js, status = cycles(ad, clock, 0.4)
+    js, status, _ = cycles(ad, clock, 0.4)
     assert (status.stop.id, status.stop.state) == ("s1", "confirmed")
     assert last_cmd(bus) == pytest.approx(at_stop)
 
@@ -264,7 +264,7 @@ def test_estop_holds_in_place_and_release_holds():
     cycles(ad, clock, 0.4, setpoint=target)
     ad.on_estop("test", clock())
     at_estop = arm.q.copy()
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert (status.estop.reason, status.estop.state) == ("test", "issued")
     assert last_cmd(bus) == pytest.approx(at_estop)
     assert all(c[3] > 0.0 for c in bus.commands[-6:])  # kp as normal
@@ -272,12 +272,12 @@ def test_estop_holds_in_place_and_release_holds():
     for i in range(15):  # setpoints during the estop change nothing
         clock.sleep(PERIOD)
         ad.on_setpoint(sp(target, seq=100 + i), clock())
-        js, status = ad.tick(clock())
+        js, status, _ = ad.tick(clock())
         assert last_cmd(bus) == pytest.approx(at_estop)
     assert status.estop.state == "confirmed"  # the fake arm held still for more than 0.2 s
     clock.sleep(PERIOD)
     ad.on_release("r1", clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert (status.release.id, status.release.state) == ("r1", "done")
     assert status.estop is None and status.fault is None
     assert last_cmd(bus) == pytest.approx(arm.q)
@@ -294,7 +294,7 @@ def test_link_lost_latches_and_damps():
     bus.freeze("joint4")
     statuses = []
     for _ in range(HW.stale_feedback_ticks):
-        js, status = ad.tick(clock())
+        js, status, _ = ad.tick(clock())
         statuses.append(status)
         clock.sleep(PERIOD)
     assert statuses[-2].fault is None  # 4 stale cycles: not yet
@@ -303,7 +303,7 @@ def test_link_lost_latches_and_damps():
     assert status.estop is not None and status.estop.reason == "link_lost"
     assert all(c[3] == 0.0 and c[4] > 0.0 and c[5] == 0.0 for c in bus.commands[-6:])  # damped, no feedforward
     ad.on_setpoint(sp(START, seq=50), clock())  # dropped while latched
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "link_lost"
     assert all(c[3] == 0.0 for c in bus.commands[-6:])
 
@@ -313,7 +313,7 @@ def test_missing_motor_is_link_lost_at_once():
     ad.tick(clock())
     clock.sleep(PERIOD)
     bus.silent.add("joint2")
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "link_lost"
     assert all(c[3] == 0.0 for c in bus.commands[-6:])
 
@@ -325,7 +325,7 @@ def test_release_while_link_down_relatches():
     cycles(ad, clock, PERIOD * (HW.stale_feedback_ticks + 1))
     n = len(bus.commands)
     ad.on_release("r1", clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert (status.release.id, status.release.state) == ("r1", "done")
     assert status.fault == "link_lost" and status.estop.reason == "link_lost"
     assert all(c[3] == 0.0 for c in bus.commands[n:])  # never a hold frame in between
@@ -341,14 +341,14 @@ def test_release_while_fault_present_is_atomic(fault):
         bus.freeze("joint4")
     else:
         bus.temps["joint3"] = 71.0
-    js, status = cycles(ad, clock, PERIOD * (HW.stale_feedback_ticks + 1))
+    js, status, _ = cycles(ad, clock, PERIOD * (HW.stale_feedback_ticks + 1))
     assert status.estop is not None and status.fault == fault
     n = len(bus.commands)
     ad.on_release("r1", clock())
     status = ad.status(clock())  # what the node would send right after the release event, before any tick
     assert (status.release.id, status.release.state) == ("r1", "done")
     assert status.estop is not None and status.estop.reason == fault and status.fault == fault
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.estop is not None and status.fault == fault
     assert all(c[3] == 0.0 for c in bus.commands[n:])  # still damped, never a hold frame
     # the fault cleared: the next release really releases and the arm holds where it is
@@ -372,7 +372,7 @@ def test_hard_stop_start_first_setpoint_at_limit_is_followed():
     ad.tick(clock())
     clock.sleep(PERIOD)
     first = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    js, status = cycles(ad, clock, 0.5, setpoint=first)
+    js, status, _ = cycles(ad, clock, 0.5, setpoint=first)
     assert status.fault is None and status.estop is None
     assert last_cmd(bus)[1:3] == pytest.approx([0.0, 0.0], abs=1e-6)
     assert all(c[3] > 0.0 for c in bus.commands[-6:])
@@ -382,7 +382,7 @@ def test_over_temperature_fault():
     bus, arm, ad, clock = make()
     cycles(ad, clock, 0.1, setpoint=START)
     bus.temps["joint3"] = 71.0
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "over_temperature:joint3"
     assert status.estop.reason == "over_temperature:joint3"
     assert all(c[3] == 0.0 for c in bus.commands[-6:])
@@ -393,7 +393,7 @@ def test_over_temperature_fault():
     ad.tick(clock())
     clock.sleep(PERIOD)
     ad.on_release("r2", clock())
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault is None and status.estop is None
     assert last_cmd(bus)[0] == pytest.approx(0.25)
     assert bus.last_kp("joint1") > 0.0
@@ -405,7 +405,7 @@ def test_tracking_error_latches_and_damps():
     status = None
     for i in range(200):
         ad.on_setpoint(sp([0.0, 1.2, 0.3, 0.0, 0.0, 0.0], seq=10 + i), clock())
-        js, status = ad.tick(clock())
+        js, status, _ = ad.tick(clock())
         clock.sleep(PERIOD)
         if status.estop is not None:
             break
@@ -421,7 +421,7 @@ def test_hardware_fault_during_contract_estop_damps():
     assert bus.last_kp("joint1") > 0.0  # B1 hold
     clock.sleep(PERIOD)
     bus.temps["joint5"] = 80.0
-    js, status = ad.tick(clock())
+    js, status, _ = ad.tick(clock())
     assert status.fault == "over_temperature:joint5"
     assert status.estop.reason == "operator"  # the first reason stays
     assert all(c[3] == 0.0 for c in bus.commands[-6:])
@@ -442,14 +442,14 @@ def test_read_only_never_moves(stub):
     ad.on_setpoint(sp([0.1 * m.can_id + 0.3 for m in HW.motors], seq=2), clock())
     for _ in range(5):
         clock.sleep(PERIOD)
-        js, status = ad.tick(clock())
+        js, status, _ = ad.tick(clock())
     ad.on_stop("s1", clock())
     ad.on_estop("x", clock())
     ad.on_release("r1", clock())
     ad.on_upstream_lost("joint_setpoint", clock())
     for _ in range(5):
         clock.sleep(PERIOD)
-        js, status = ad.tick(clock())
+        js, status, _ = ad.tick(clock())
     arm.close()
     assert not {e[0] for e in log} & MOVES
     assert status.enabled is False
@@ -562,7 +562,7 @@ def test_keep_does_not_survive_a_hardware_fault():
     cycles(ad, clock, 0.5)
     ad.on_release("r1", clock())
     bus.temps["joint3"] = 71.0  # the very next read reports the fault
-    js, status = cycles(ad, clock, 0.2)
+    js, status, _ = cycles(ad, clock, 0.2)
     assert status.fault == "over_temperature:joint3"
     for j in HW.joints:  # damped, the arm sinks
         bus.pos[j] -= 0.02
@@ -619,3 +619,68 @@ def test_a_second_release_with_nothing_latched_keeps_the_keep():
     ad.on_release("r2", clock())
     cycles(ad, clock, 0.3)
     assert np.array([bus.motor_pos(j) for j in HW.joints]) == pytest.approx(held, abs=1e-9)
+
+
+# ---------------------------------------------------------------- contract 1.2: frame times (read stamps)
+
+class NsClock:
+    """A monotonic ns clock for the arm's frame times: each call returns the next value of ``times``."""
+
+    def __init__(self, times):
+        self.times = list(times)
+
+    def __call__(self):
+        return self.times.pop(0)
+
+
+def test_joint_stamp_is_the_oldest_frame():
+    bus, arm, ad, clock = make()
+    arm.mono_ns = NsClock([1000, 1500] + [1500] * 4)  # motor 1 answers at 1000, motor 2 at 1500, the rest later
+    js, status, read_ns = ad.tick(clock())
+    assert read_ns == arm.q_read_ns == 1000
+
+
+def test_stale_frame_keeps_its_time():
+    bus, arm, ad, clock = make(enabled=False)
+    seen = []
+    t = 1000
+    for k in range(6):
+        if k == 2:
+            bus.freeze("joint2")  # joint2 answers no fresh frame from now on
+        if k == 4:
+            bus.frozen.clear()
+        arm.mono_ns = NsClock([t + i for i in range(6)])
+        ad.tick(clock())
+        seen.append(arm.q_read_ns)
+        clock.sleep(PERIOD)
+        t += 100
+    # fresh at 1000, 1100 (oldest = the first motor's frame); frozen at k=2,3: joint2 stays at 1101 -> the stamp stays
+    assert seen[0] == 1000 and seen[1] == 1100
+    assert seen[2] == seen[3] == 1101
+    assert seen[4] > seen[3]
+    assert seen == sorted(seen)  # never decreases
+
+
+def test_no_read_time_until_every_motor_has_answered():
+    bus = FakeBus(HW, start_joints=START)
+    bus.freeze("joint3")
+    clock = FakeClock()
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep)
+    arm.start(enable=False)
+    ad = B601Adapter(arm, make_core(DESC), CHAIN, False, wall=clock)
+    assert arm.q_read_ns is None
+    js, status, read_ns = ad.tick(clock())
+    assert read_ns is None and ad.read_ns is None
+    bus.frozen.clear()
+    js, status, read_ns = ad.tick(clock() + 1.0)
+    assert read_ns is not None and ad.read_ns == read_ns
+
+
+def test_adapter_read_ns_is_the_newest_and_never_decreases():
+    bus, arm, ad, clock = make()
+    reads = []
+    for _ in range(5):
+        ad.tick(clock())
+        reads.append(ad.read_ns)
+        clock.sleep(PERIOD)
+    assert reads == sorted(reads) and reads[0] is not None

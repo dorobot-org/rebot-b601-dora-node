@@ -1,4 +1,4 @@
-"""B601Adapter: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.0.
+"""B601Adapter: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract (1.2: stamped outputs).
 
 ``SetpointAdapterCore`` (dora-moveit) decides; ``ArmController`` carries it out on the motors. The dora side (ports,
 status cadence, truth log) is the node's.
@@ -74,6 +74,7 @@ class B601Adapter:
         # core holds that target the motors keep their command (see _what_to_send)
         self._keep: Optional[list] = None
         self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
+        self._read_ns: Optional[int] = None  # the newest ``q_read_ns`` produced (never decreases)
 
     # ------------------------------------------------------------ contract inputs
 
@@ -119,14 +120,24 @@ class B601Adapter:
 
     # ------------------------------------------------------------ control cycle
 
-    def tick(self, now: float) -> Optional[Tuple[JointState, ArmStatus]]:
-        """One control cycle if it is due (else ``None``): read, update the core, drive. Returns the state and
-        status to send."""
+    @property
+    def read_ns(self) -> Optional[int]:
+        """The read time of the newest measurement (the stamp of an ``arm_status``); None before the first
+        complete read."""
+        return self._read_ns
+
+    def tick(self, now: float) -> Optional[Tuple[JointState, ArmStatus, Optional[int]]]:
+        """One control cycle if it is due (else ``None``): read, update the core, drive. Returns the state, the
+        status and ``q_read_ns`` (the stamp of the state: the oldest frame that makes up ``q``; None until every
+        motor has answered)."""
         if self._last_cycle is not None and now - self._last_cycle < self.gate:
             return None
         self._last_cycle = now
         fault = self._read_fault = self.arm.read(now)
         q = self.arm.q.copy()
+        read_ns = self.arm.q_read_ns
+        if read_ns is not None:
+            self._read_ns = read_ns if self._read_ns is None else max(self._read_ns, read_ns)
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:
             self._hw_fault, self._keep = True, None
@@ -134,7 +145,7 @@ class B601Adapter:
         kind, target = self._what_to_send(now)
         self.arm.drive(kind, target, now)
         state = JointState(self.wall(), {self.chain: ChainState(self.names, tuple(float(x) for x in q), None)})
-        return state, self.status(now)
+        return state, self.status(now), read_ns
 
     def _what_to_send(self, now: float) -> Tuple[str, Optional[np.ndarray]]:
         cmd = self.core.command(now)
