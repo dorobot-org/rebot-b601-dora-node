@@ -619,3 +619,335 @@ def test_a_second_release_with_nothing_latched_keeps_the_keep():
     ad.on_release("r2", clock())
     cycles(ad, clock, 0.3)
     assert np.array([bus.motor_pos(j) for j in HW.joints]) == pytest.approx(held, abs=1e-9)
+
+
+# ---------------------------------------------------------------- gripper (motor 7): contract 1.1 end effector
+
+import json  # noqa: E402
+
+from b601_rs_node.bus import GRIPPER  # noqa: E402
+from b601_rs_node.gripper import GripperMotor  # noqa: E402
+from dora_moveit.controller.messages import DEFAULTS  # noqa: E402
+
+G = HW.gripper
+KP_DEFAULT = G.kp_min + (G.kp_max - G.kp_min) * G.default_effort  # effort null: 7.5
+
+
+def make_gripper(opening=1.0, obj=None, enabled=True, start=START, **bus_kw):
+    """The adapter on the fake arm with the fake gripper on motor 7 at ``opening`` (``obj``: an object a closing
+    gripper stops at), started as the node starts it (``arm.start``, then ``start_gripper``)."""
+    clock = FakeClock()
+    bus = FakeBus(HW, start_joints=start, gripper_start=opening, gripper_object=obj, **bus_kw)
+    grip = GripperMotor(bus, G, HW.max_temperature_c, HW.stale_feedback_ticks, HW.tracking_breach_ticks,
+                        period=PERIOD)
+    arm = ArmController(bus, HW, LOWER, UPPER, VMAX, clock=clock, sleep=clock.sleep, gripper=grip)
+    arm.start(enable=enabled)
+    adapter = B601Adapter(arm, make_core(DESC), CHAIN, enabled, wall=clock)
+    adapter.start_gripper()
+    return bus, arm, adapter, clock
+
+
+def ee(position, id="c1", effort=None):
+    """An ``end_effector`` command as it arrives (UTF-8 JSON bytes)."""
+    return json.dumps({"id": id, "position": position, "effort": effort}).encode()
+
+
+def until_done(ad, clock, max_s=DEFAULTS.ee_timeout_s):
+    """Tick every control period until the gripper's command is no longer ``moving`` (at most ``max_s``). Returns
+    the last status and the time it took."""
+    t0 = clock()
+    status = ad.status(clock())
+    while clock() - t0 < max_s:
+        _, status = ad.tick(clock())
+        clock.sleep(PERIOD)
+        if status.end_effector.state != "moving":
+            break
+    return status, clock() - t0
+
+
+def gripper_frames(bus, n=0):
+    """The gripper's MIT frames sent since ``bus.commands[n]``."""
+    return [c for c in bus.commands[n:] if c[0] == GRIPPER]
+
+
+def joint_frames(bus, n=0):
+    return [c for c in bus.commands[n:] if c[0] != GRIPPER]
+
+
+def opening_of(frame):
+    """The opening a frame (joint, pos, vel, kp, kd, tau) commands."""
+    return G.to_opening(frame[1])
+
+
+def test_close_reaches():
+    bus, arm, ad, clock = make_gripper(opening=1.0)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.0), clock())
+    e = ad.status(clock()).end_effector
+    assert (e.state, e.target, e.id, e.fault) == ("moving", 0.0, "c1", None)
+    status, took = until_done(ad, clock)
+    e = status.end_effector
+    assert (e.state, e.target, e.id, e.fault) == ("reached", 0.0, "c1", None)
+    assert took < DEFAULTS.ee_timeout_s
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(0.0, abs=0.03)  # the L1 truth bound at reached
+    assert status.estop is None and status.fault is None
+
+
+def test_close_on_object_ends_blocked_and_squeezes():
+    # spec 5.5 rule 3: after blocked the gripper holds a small squeeze past the contact (not the full target)
+    bus, arm, ad, clock = make_gripper(opening=1.0, obj=0.4)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.0), clock())
+    status, _ = until_done(ad, clock)
+    e = status.end_effector
+    assert (e.state, e.target, e.fault) == ("blocked", 0.0, None)
+    assert e.position == pytest.approx(0.4, abs=1e-6)
+    n = len(bus.commands)
+    js, status = cycles(ad, clock, 1.0)
+    assert status.end_effector.state == "blocked" and status.estop is None and status.fault is None
+    assert arm.gripper.mode == "hold"
+    assert arm.gripper.cmd == pytest.approx(0.4 - G.squeeze, abs=1e-6)  # 0.35
+    frames = gripper_frames(bus, n)
+    assert len(frames) == 50 and all(opening_of(f) == pytest.approx(0.35, abs=1e-6) for f in frames)
+    assert all(f[3] == pytest.approx(KP_DEFAULT) for f in frames) and KP_DEFAULT == pytest.approx(7.5)
+
+
+def test_open_after_blocked_lets_go():
+    # Review Focus 1: an open right after a close ended blocked leaves the squeeze; the ramp starts from the
+    # measured opening (the contact), not from the squeezed command
+    bus, arm, ad, clock = make_gripper(opening=1.0, obj=0.4)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.0), clock())
+    until_done(ad, clock)
+    cycles(ad, clock, 0.2)
+    assert arm.gripper.cmd == pytest.approx(0.35, abs=1e-6)
+    n = len(bus.commands)
+    ad.on_end_effector(ee(1.0, id="o1"), clock())
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    first = gripper_frames(bus, n)[0]
+    assert 0.4 - 1e-9 <= opening_of(first) <= 0.4 + G.max_speed * PERIOD + 1e-9
+    status, _ = until_done(ad, clock)
+    e = status.end_effector
+    assert (e.state, e.target, e.id, e.fault) == ("reached", 1.0, "o1", None)
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(1.0, abs=0.03)
+    opened = [opening_of(f) for f in gripper_frames(bus, n)]
+    assert all(b >= a - 1e-9 for a, b in zip(opened, opened[1:]))  # opens all the way, never squeezes again
+    assert min(opened) >= 0.4 - 1e-9
+
+
+@pytest.mark.parametrize("value, reason", [
+    (json.dumps({"id": "c1", "position": 1.5, "effort": None}).encode(), "out_of_range"),
+    (json.dumps({"id": "c1", "position": float("nan"), "effort": None}).encode(), "not_finite"),
+    (json.dumps({"id": "c1", "position": 0.0}).encode(), "format"),  # the effort key is required
+    (b"not json", "format"),
+])
+def test_refused_commands(value, reason):
+    bus, arm, ad, clock = make_gripper(opening=0.6)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(value, clock())
+    status = ad.status(clock())
+    e = status.end_effector
+    assert (e.state, e.target, e.fault) == ("failed", None, "end_effector_refused:" + reason)
+    assert status.estop is None and status.fault is None  # the arm is not concerned
+    js, status = cycles(ad, clock, 0.5)
+    assert status.end_effector.state == "failed"
+    assert status.end_effector.position == pytest.approx(0.6)
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(0.6)  # the opening unchanged
+    assert opening_of(gripper_frames(bus)[-1]) == pytest.approx(0.6)
+
+
+def closing_then(event):
+    """Close from fully open; after 0.3 s (still moving) send ``event`` (``"estop"`` or ``"stop"``); returns the
+    fixture and the status right after the event."""
+    bus, arm, ad, clock = make_gripper(opening=1.0)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.0), clock())
+    cycles(ad, clock, 0.3)
+    assert ad.status(clock()).end_effector.state == "moving"
+    assert 0.6 < arm.gripper.opening < 0.8
+    if event == "estop":
+        ad.on_estop("op", clock())
+    else:
+        ad.on_stop("s1", clock())
+    return bus, arm, ad, clock, ad.status(clock())
+
+
+def assert_holds_where_measured(bus, arm, ad, clock, seconds=0.6):
+    """Every cycle the gripper holds (kp > 0) at the opening measured, never above it (never opens), and it no
+    longer closes: the opening after the first cycle stays."""
+    held = None
+    for _ in range(int(round(seconds / PERIOD))):
+        ad.tick(clock())
+        clock.sleep(PERIOD)
+        measured = arm.gripper.opening
+        held = measured if held is None else held
+        frame = bus.last_gripper_frame()  # (pos, vel, kp, kd, tau)
+        assert arm.gripper.mode == "hold"
+        assert arm.gripper.cmd == pytest.approx(measured, abs=1e-9)
+        assert G.to_opening(frame[0]) <= measured + 1e-9
+        assert frame[2] > 0.0
+        assert measured == pytest.approx(held, abs=1e-9)
+    return held
+
+
+def test_estop_while_closing_holds():
+    bus, arm, ad, clock, status = closing_then("estop")
+    e = status.end_effector
+    assert (e.state, e.fault, e.target) == ("failed", "estop", None)
+    assert_holds_where_measured(bus, arm, ad, clock)
+    assert ad.status(clock()).end_effector.state == "failed"
+
+
+def test_stop_while_closing_holds():
+    bus, arm, ad, clock, status = closing_then("stop")
+    e = status.end_effector
+    assert (e.state, e.fault, e.target) == ("failed", "stopped", None)
+    assert_holds_where_measured(bus, arm, ad, clock)
+
+
+def test_upstream_lost_while_closing_holds():
+    bus, arm, ad, clock = make_gripper(opening=1.0)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.0), clock())
+    cycles(ad, clock, 0.3)
+    ad.on_upstream_lost("joint_setpoint", clock())
+    e = ad.status(clock()).end_effector
+    assert (e.state, e.fault) == ("failed", "stopped")
+    assert_holds_where_measured(bus, arm, ad, clock)
+
+
+def test_command_while_latched_is_refused():
+    bus, arm, ad, clock = make_gripper(opening=1.0)
+    cycles(ad, clock, 0.1)
+    ad.on_estop("op", clock())
+    ad.tick(clock())
+    clock.sleep(PERIOD)
+    ad.on_end_effector(ee(0.0, id="c2"), clock())
+    status = ad.status(clock())
+    e = status.end_effector
+    assert (e.state, e.id, e.target, e.fault) == ("failed", "c2", None, "end_effector_refused:estop_latched")
+    assert status.estop is not None and status.estop.reason == "op"  # a gripper command never clears an estop
+    cycles(ad, clock, 0.3)
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(1.0)
+
+
+def test_arm_fault_while_closing_keeps_the_gripper_holding():
+    # Review Focus 3 / spec 5.5 rule 1: a fault of joints 1-6 damps the arm; the gripper's command ends failed
+    # (estop) and the gripper holds where it is (kp > 0), it does not open
+    bus, arm, ad, clock = make_gripper(opening=1.0, stuck=("joint3",))
+    cycles(ad, clock, 0.1, setpoint=START)
+    away = [0.0, 0.2, 1.3, 0.0, 0.0, 0.0]
+    status, closing = None, False
+    for i in range(300):
+        ad.on_setpoint(sp(away, seq=10 + i), clock())
+        if not closing and abs(arm.cmd[2] - arm.q[2]) > HW.max_tracking_error:
+            ad.on_end_effector(ee(0.0), clock())  # the breach count starts: the fault comes 0.5 s later
+            closing = True
+        js, status = ad.tick(clock())
+        clock.sleep(PERIOD)
+        if status.estop is not None:
+            break
+    assert closing
+    assert status.fault == "tracking_error:joint3" and status.estop.reason == "tracking_error:joint3"
+    e = status.end_effector
+    assert (e.state, e.fault, e.target) == ("failed", "estop", None)
+    assert 0.2 < arm.gripper.opening < 0.8  # it was still closing
+    n = len(bus.commands)
+    held = assert_holds_where_measured(bus, arm, ad, clock)
+    assert all(c[3] == 0.0 for c in joint_frames(bus, n))  # the arm damps
+    assert G.to_opening(bus.gripper_motor_pos()) == pytest.approx(held)
+
+
+def test_gripper_fault_latches_the_arm_and_damps_both():
+    # spec 5.5 rule 2: the whole arm latches an estop with the gripper's reason and damps; the gripper damps too
+    bus, arm, ad, clock = make_gripper(opening=1.0)
+    cycles(ad, clock, 0.1, setpoint=START)
+    ad.on_end_effector(ee(0.0), clock())
+    cycles(ad, clock, 0.2)
+    n = len(bus.commands)
+    bus.temps[GRIPPER] = 71.0
+    js, status = ad.tick(clock())
+    clock.sleep(PERIOD)
+    assert status.estop.reason == "over_temperature:gripper" and status.fault == "over_temperature:gripper"
+    e = status.end_effector
+    assert (e.state, e.fault, e.target) == ("failed", "over_temperature:gripper", None)
+    assert arm.mode == "damp" and arm.gripper.mode == "damp"
+    assert all(c[3] == 0.0 for c in bus.commands[n:])  # the joints and the gripper: kp 0 at once
+    assert gripper_frames(bus, n)
+    js, status = cycles(ad, clock, 0.3)
+    assert all(c[3] == 0.0 for c in bus.commands[n:])
+    assert status.estop.reason == "over_temperature:gripper"
+    assert not ad.exit_may_lower()
+
+
+def test_release_with_the_gripper_fault_present_latches_again():
+    # Review Focus 5: a release while the gripper fault is still read latches again at once (inside on_release,
+    # as for an arm fault); the gripper keeps damping. Once the fault is gone a release releases, and the gripper
+    # holds where it is measured then.
+    bus, arm, ad, clock = make_gripper(opening=0.5)
+    cycles(ad, clock, 0.1, setpoint=START)
+    bus.temps[GRIPPER] = 71.0
+    js, status = cycles(ad, clock, 0.1)
+    assert status.estop.reason == "over_temperature:gripper"
+    n = len(bus.commands)
+    ad.on_release("r1", clock())
+    status = ad.status(clock())  # what the node sends right after the release event, before any tick
+    assert (status.release.id, status.release.state) == ("r1", "done")
+    assert status.estop is not None and status.estop.reason == "over_temperature:gripper"
+    assert status.fault == "over_temperature:gripper"
+    assert not ad.exit_may_lower()
+    js, status = cycles(ad, clock, 0.2)
+    assert status.estop is not None
+    assert all(c[3] == 0.0 for c in bus.commands[n:])  # still damping, never a hold frame in between
+    assert arm.gripper.mode == "damp"
+    # cooled down; what it held moved it while damped: the next release releases, the gripper holds there
+    bus.temps[GRIPPER] = 40.0
+    bus.move_gripper_by_hand(0.3)
+    cycles(ad, clock, 0.1)
+    assert arm.gripper.mode == "damp"  # no release yet
+    ad.on_release("r2", clock())
+    status = ad.status(clock())
+    assert status.estop is None and status.fault is None and status.release.id == "r2"
+    ad.tick(clock())
+    assert arm.gripper.mode == "hold" and bus.last_gripper_frame()[2] > 0.0
+    assert G.to_opening(bus.last_gripper_frame()[0]) == pytest.approx(0.3)
+    assert ad.exit_may_lower()
+
+
+def test_exit_may_not_lower_with_a_gripper_fault_read_not_yet_latched(monkeypatch):
+    bus, arm, ad, clock = make_gripper(opening=0.5)
+    cycles(ad, clock, 0.1, setpoint=START)
+    assert ad.exit_may_lower()
+    bus.temps[GRIPPER] = 90.0
+    monkeypatch.setattr(ad.core, "on_fault", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("core broke")))
+    with pytest.raises(RuntimeError):
+        ad.tick(clock())
+    assert not ad.core.latched
+    assert not ad.exit_may_lower()
+
+
+def test_status_has_end_effector_only_with_a_gripper():
+    bus, arm, ad, clock = make()
+    ad.start_gripper()  # no gripper: nothing
+    assert ad.gripper is None
+    ad.on_end_effector(ee(0.0), clock())  # ignored without a gripper
+    js, status = ad.tick(clock())
+    assert status.end_effector is None
+    bus, arm, ad, clock = make_gripper(opening=0.7)
+    js, status = ad.tick(clock())
+    assert status.contract == "1.1"
+    e = status.end_effector
+    assert (e.kind, e.target, e.id, e.state, e.fault) == ("gripper", None, None, "idle", None)
+    assert e.position == pytest.approx(0.7)
+    assert ad.status(clock()).end_effector == e
+
+
+def test_read_only_gripper_reports_and_sends_nothing():
+    bus, arm, ad, clock = make_gripper(opening=0.8, enabled=False)
+    cycles(ad, clock, 0.1)
+    ad.on_end_effector(ee(0.0), clock())
+    js, status = cycles(ad, clock, 0.5)
+    assert status.enabled is False and status.estop is None and status.fault is None
+    assert status.end_effector.state == "moving" and status.end_effector.position == pytest.approx(0.8)
+    assert bus.commands == [] and arm.gripper.mode == "none"

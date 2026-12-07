@@ -1,7 +1,8 @@
-"""B601Adapter: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.0.
+"""B601Adapter: the B601-RS as a setpoint-mode adapter of dora-moveit's arm controller contract 1.1.
 
 ``SetpointAdapterCore`` (dora-moveit) decides; ``ArmController`` carries it out on the motors. The dora side (ports,
-status cadence, truth log) is the node's.
+status cadence, truth log) is the node's. With a gripper (motor 7) the contract's end effector is a gripper:
+dora-moveit's ``GripperCore`` decides, ``ArmController.gripper`` (a ``GripperMotor``) carries it out (below).
 
 - One control cycle per ``tick(now)`` at most every ``(1 - CYCLE_SLACK) / control_hz`` (15 ms at 50 Hz): a faster tick (L1 ticks
   every 10 ms, the arm runs at 50 Hz) does not send more commands or move faster. Between cycles ``tick`` returns
@@ -25,15 +26,38 @@ status cadence, truth log) is the node's.
   pass without the arm moving and failed its release check.)
 - Read only (``enabled`` False): the state and status are reported as usual (``enabled: false``), setpoints go to
   the core, nothing is sent to the motors.
+
+The gripper (``start_gripper()`` after ``arm.start``; without a gripper nothing below happens and ``arm_status`` has no
+``end_effector``). ``on_end_effector`` gives the command to ``GripperCore`` (it refuses what is malformed, out of
+range or sent while the estop is latched: ``end_effector_refused:<reason>``); ``on_stop`` / ``on_estop`` and a lost
+upstream that is a stop for the arm end a ``moving`` command (``failed``: ``stopped`` / ``estop``) and the gripper
+holds where it is, it never opens. Each control cycle, after the read (spec 5.5):
+
+1. a fault of joints 1-6 latches and damps the arm as above; the gripper's command ends as on an estop and the
+   gripper keeps holding (kp > 0, it does not open);
+2. a fault of the gripper itself (``link_lost``, ``over_temperature:gripper``, ``tracking_error:gripper``) latches the
+   arm's estop with that reason (the arm damps), ends the gripper's command ``failed`` with that fault, and the
+   gripper damps (kp 0: what it holds can fall) until a release. A release while the gripper's fault is still read
+   latches again at once, as for the arm's; after the release the gripper holds where it is measured then;
+3. otherwise ``GripperCore`` is given the measured opening and the gripper is set from its state: ``moving``: a move
+   to the target (``GripperMotor.move``: ramped, its lead bounded); ``blocked``: a hold ``squeeze`` past the contact
+   toward the target (clipped to [0, 1]): a small holding force, not the full target's, so the stall current stays
+   low; else a hold at ``GripperCore.command()`` (where it is). The effort is the command's (``None``: the
+   configured default).
+
+Rule 4 (at exit the gripper is disabled only with the arm at rest) is ``ArmController.close``'s. ``exit_may_lower``
+is False while a gripper fault is latched or read.
 """
 
 import dataclasses
+import math
 import time
 from typing import Callable, Optional, Tuple
 
 import numpy as np
 
-from dora_moveit.controller.adapter_core import SetpointAdapterCore
+from dora_moveit.controller.adapter_core import UPSTREAM_PORTS, SetpointAdapterCore
+from dora_moveit.controller.end_effector_core import GripperCore
 from dora_moveit.controller.messages import (
     DEFAULTS,
     ArmStatus,
@@ -74,6 +98,19 @@ class B601Adapter:
         # core holds that target the motors keep their command (see _what_to_send)
         self._keep: Optional[list] = None
         self._read_fault: Optional[str] = None  # the hardware fault the last read reported (None: none)
+        self.gripper: Optional[GripperCore] = None  # the end effector's contract logic (start_gripper)
+        self._gripper_read_fault: Optional[str] = None  # the gripper's fault the last read reported (None: none)
+        self._gripper_damped = False  # a gripper fault latched the arm: the gripper damps until a release
+
+    def start_gripper(self) -> None:
+        """The end effector, after ``arm.start``: ``GripperCore`` at the opening measured then, with the configured
+        reached and stall bounds. Without a gripper (``arm.gripper`` None) nothing."""
+        motor = self.arm.gripper
+        if motor is None:
+            return
+        cfg = motor.cfg
+        self.gripper = GripperCore(motor.opening, reached_tol=cfg.reached_tol, stall_eps=cfg.stall_eps,
+                                   stall_s=cfg.stall_s)
 
     # ------------------------------------------------------------ contract inputs
 
@@ -84,13 +121,22 @@ class B601Adapter:
         """A setpoint the node could not decode."""
         self.core.refuse(reason, now)
 
+    def on_end_effector(self, value, now: float) -> None:
+        """A gripper command as it arrived (``GripperCore`` decodes it, or refuses it); without a gripper nothing."""
+        if self.gripper is not None:
+            self.gripper.on_command(value, now, latched=self.core.latched)
+
     def on_stop(self, id: str, now: float) -> None:
         self._keep = None  # a stop holds where the arm is
         self.core.on_stop(id, now)
+        if self.gripper is not None:
+            self.gripper.on_stop(now)
 
     def on_estop(self, reason: str, now: float) -> None:
         self._keep = None
         self.core.on_estop(reason, now)
+        if self.gripper is not None:
+            self.gripper.on_estop(now)
 
     def on_release(self, id: str, now: float) -> None:
         was_latched = self.core.latched
@@ -98,24 +144,30 @@ class B601Adapter:
         if not (was_latched and not self.core.latched):  # nothing released: changes nothing, the keep too
             return
         self._keep = None
-        if self._read_fault is not None:  # the fault is still there: latch again before anyone sees it released
-            self.core.on_fault(self._read_fault, latch=True, now=now)
+        still = self._read_fault if self._read_fault is not None else self._gripper_read_fault
+        if still is not None:  # the fault is still there: latch again before anyone sees it released
+            self.core.on_fault(still, latch=True, now=now)
             return
         # held (not damped, not after a hardware fault): keep holding there
         if not self._hw_fault and self.arm.mode in ("hold", "estop") and self.arm.cmd is not None:
             self._keep = [None, self.arm.cmd.copy()]
         self._hw_fault = False
+        self._gripper_damped = False  # from the next cycle the gripper holds where it is measured
 
     def exit_may_lower(self) -> bool:
         """On exit, may the arm be lowered under power (``ArmController.close(lower=True)``)? Only with nothing
-        latched: after an estop the operator stopped the arm (it may be blocked), after a hardware fault the
-        measurement or the control is not to be trusted; then the arm is only damped."""
+        latched: after an estop the operator stopped the arm (it may be blocked), after a hardware fault (the
+        arm's or the gripper's) the measurement or the control is not to be trusted; then the arm is only
+        damped."""
         return (not self.core.latched and not self._hw_fault and self._read_fault is None
+                and not self._gripper_damped and self._gripper_read_fault is None
                 and self.arm.mode != "damp")  # damping: a hardware fault was just released, no hold yet
 
     def on_upstream_lost(self, port: str, now: float) -> None:
         self._keep = None
         self.core.on_upstream_lost(port, now)
+        if self.gripper is not None and port in UPSTREAM_PORTS:  # a stop for the arm (core): for the gripper too
+            self.gripper.on_stop(now)
 
     # ------------------------------------------------------------ control cycle
 
@@ -126,12 +178,22 @@ class B601Adapter:
             return None
         self._last_cycle = now
         fault = self._read_fault = self.arm.read(now)
+        gripper_fault = self._gripper_read_fault = self.arm.gripper_fault
         q = self.arm.q.copy()
         self.core.on_state({self.chain: q}, {self.chain: None}, now)
         if fault is not None:
             self._hw_fault, self._keep = True, None
             self.core.on_fault(fault, latch=True, now=now)
+            if self.gripper is not None:  # rule 1: its command ends as on an estop, the gripper holds
+                self.gripper.on_estop(now)
+        if gripper_fault is not None:  # rule 2: the arm latches with the gripper's reason and damps, so does it
+            self._hw_fault, self._keep = True, None
+            self.core.on_fault(gripper_fault, latch=True, now=now)
+            if not self._gripper_damped:  # once per latch: a command refused meanwhile keeps its refusal
+                self._gripper_damped = True
+                self.gripper.on_hardware_fault(gripper_fault, now)
         kind, target = self._what_to_send(now)
+        self._set_gripper(now)
         self.arm.drive(kind, target, now)
         state = JointState(self.wall(), {self.chain: ChainState(self.names, tuple(float(x) for x in q), None)})
         return state, self.status(now)
@@ -159,9 +221,33 @@ class B601Adapter:
             self._keep = None
         return cmd.kind, target
 
+    def _set_gripper(self, now: float) -> None:
+        """Give ``GripperCore`` the measured opening, then set the gripper motor from its state (module docstring);
+        ``arm.drive`` sends its frame. Read only: the motor is left unset (nothing is sent)."""
+        core, motor = self.gripper, self.arm.gripper
+        if core is None:
+            return
+        core.on_measure(motor.opening, now)
+        if not self.enabled:
+            return
+        if self._gripper_damped:
+            motor.damp()
+            return
+        ee = core.status()
+        if ee.state == "moving":
+            motor.move(core.command(), core.effort)
+        elif ee.state == "blocked":  # rule 3: a squeeze past the contact (the hold), toward the target
+            contact = core.command()
+            squeezed = contact + math.copysign(motor.cfg.squeeze, ee.target - contact)
+            motor.hold(min(max(squeezed, 0.0), 1.0), core.effort)
+        else:
+            motor.hold(core.command(), core.effort)
+
     def status(self, now: float) -> ArmStatus:
-        """The ``arm_status`` now, stamped with the wall clock."""
-        return dataclasses.replace(self.core.status(now, mode="setpoint", enabled=self.enabled), stamp=self.wall())
+        """The ``arm_status`` now, stamped with the wall clock; with a gripper it carries ``end_effector``."""
+        s = self.core.status(now, mode="setpoint", enabled=self.enabled)
+        ee = None if self.gripper is None else self.gripper.status()
+        return dataclasses.replace(s, stamp=self.wall(), end_effector=ee)
 
     @property
     def max_temp_c(self) -> Optional[float]:
