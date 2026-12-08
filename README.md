@@ -60,7 +60,7 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   `ready`); dora-moveit's `builtin:arm_command` drives the fake arm and MuJoCo through arm_api, directly and through
   moveit-arm-dora-node 0.2.0 ([arm_api](#commanding-the-arm-through-arm_api-fake-arm-and-mujoco)). On the real arm
   since bring-up P11, with `dora-moveit-arm` ([results](#p11-results-2026-12-07)); not yet through
-  moveit-arm-dora-node or Octos (P12).
+  moveit-arm-dora-node or Octos (P12b).
 - The gripper (2026-12-07, the same core; manifest 1.2, contract 1.1 with an end effector): with `B601_GRIPPER=1`
   the node drives motor 7 as the contract's gripper ([The gripper](#the-gripper)); the fake adapter declares it.
   Without hardware the 417 tests pass, L1 with `--end-effector gripper` passes on the fake arm (E1-E4, also with an
@@ -76,8 +76,8 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   6/6 in MuJoCo; [Conformance check](#conformance-check-l0-l2-manifest-11)), and `dora-moveit-check arm-exec`
   (arm-exec/2 through `builtin:arm_command` on the fake arm and its gripper, synthetic TTLs) passes 14/14: `plan_only`
   and `move_measured` on `ready`, the gripper's close measured from a stamped `arm_status`. The real arm ran none of
-  this then; since, the stamps and the gripper ran on it in bring-up P10 and the command flow in P11. arm-exec/2 has
-  not run on the real arm.
+  this then; since, the stamps and the gripper ran on it in bring-up P10 and the command flow in P11. arm-exec/2 ran on
+  the real arm in bring-up P12a ([results](#p12a-results-2026-12-07)).
 - Bring-up P9 (2026-12-07, tools at `0c48129`, node code unchanged; [results](#p9-results-2026-12-07)): the gripper
   calibrated on the real arm (a stroke of 5.928 rad, 7.55 times the 0.785 rad assumed before), its gains tuned on
   that stroke with motor 7 alone powered (`tools/gripper_check.py`: the full stroke at effort 0.5, 8/8 reached, no
@@ -89,8 +89,15 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   ([results](#p10-results-2026-12-07), with the measured stamp intervals); the real command flow driven with
   `dora-moveit-arm`: 16 of 16 steps as expected (`home`, `ready`, 5 cm left / right / up / down and back, the gripper
   closed and opened, the box's refusal with `--plan-only`), one Ctrl-C: `motors disabled`
-  ([results](#p11-results-2026-12-07)). Not yet on the real arm: arm-exec/2 (the Open Robot SDK) and Octos (P12).
-  Without hardware the 487 tests pass.
+  ([results](#p11-results-2026-12-07)). arm-exec/2 (the Open Robot SDK) ran on the real arm since, in P12a (next);
+  Octos (P12b) not yet. Without hardware the 487 tests pass.
+- Bring-up P12a (2026-12-07, this package at `7b171b0`, dora-moveit `aaa8af1`, the Open Robot SDK at
+  open-robot-stack `bba4d77`): the real arm and its gripper driven through the SDK's robot-exec/2 gateway and
+  arm-exec/2 to dora-moveit's `builtin:arm_command` in managed mode (`b601_rs_sdk_real`), one confirm gate per
+  step: **36/36 PASS** in the second run ([results](#p12a-results-2026-12-07)): `home`, `ready`, 5 cm left /
+  right / up / down and back, the box's refusal, a plan-only move, the gripper closed and opened, a scoped stop in
+  mid-move, and the exit (the SDK's stop, then one SIGINT: `motors disabled`). The first run stopped at its sixth
+  step on the test's own tool check, which was tighter than the arm's arrival tolerance.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -301,7 +308,7 @@ box's floor (0.20 m), so that joint move's path leaves the box.
 The same app on `b601_rs_real`, which **powers the motors, the gripper included** (since bring-up P9), with the
 workspace box measured on the arm and arm_api's default ports, 9988 (operator) and 9989 (app): the real arm's, so a
 program aimed at the default ports reaches this arm and no simulated one. Render it and check it at any time; run it
-only as a bring-up step with its go (P11, P12, under the rules of
+only as a bring-up step with its go (P11, P12b, under the rules of
 [Bring-up on the real arm](#bring-up-on-the-real-arm)). P11 ran it on 2026-12-07 ([results](#p11-results-2026-12-07)):
 
 ```bash
@@ -984,8 +991,8 @@ dora drops at most a few `tick` inputs of `arm` while the node enables (start-up
 
 ### P9-P12: the gripper and the command flow on the real arm
 
-P9, P10 and P11 passed (2026-12-07: [P9](#p9-results-2026-12-07), [P10](#p10-results-2026-12-07),
-[P11](#p11-results-2026-12-07)); P12 not run yet. These steps are the user's,
+P9, P10, P11 and P12a passed (2026-12-07: [P9](#p9-results-2026-12-07), [P10](#p10-results-2026-12-07),
+[P11](#p11-results-2026-12-07), [P12a](#p12a-results-2026-12-07)); P12b not run yet. These steps are the user's,
 **each with its own go**, under the rules of
 [Bring-up on the real arm](#bring-up-on-the-real-arm) (a person at the arm with a hand on the 48 V switch; the
 command, what to expect and when to cut the 48 V agreed before each powered run). Run them inside tmux
@@ -1001,7 +1008,8 @@ hand: a jaw pushed open more than 0.3 for about 0.5 s is `tracking_error:gripper
 | P9 calibration, floor and the first gripper moves | no, then motor 7 only | P9.1, motors off: `python tools/read_state.py --gripper --seconds 60` with the gripper opened fully and closed by hand: the summary line `gripper  motor [min, max] rad ...` gives `open_pos` (the open end) and `closed_pos` (the closed end) for `config/b601_rs.hw.yaml`; then `calibrated: true`, and a second read. P9.2, motors off: the workspace floor: `python tools/read_state.py --fk --seconds 30` with the gripper tip on the table by hand, pointing down: the `tool` rows' z is the table's height in the base frame, the floor that z plus 3 cm; then the arm posed near `ready` by hand and read the same way, for its clearance of the table and the mount. P9.3, powered, motor 7 alone (the arm's motors are not on the bus): `python tools/gripper_check.py` from fully open (openings 0.9, 0.8, 0.9, 1.0 at effort 0, the lowest force; each step 0.05 to 0.25, refused otherwise; judged reached or blocked by GripperCore, as the node judges a gripper command). P9.4, a commit with the user's go: `b601_rs_real` gets `B601_GRIPPER: "1"` and `end_effector: {kind: gripper}`, and this README gets the real command flow with the measured box and a check that `ready` is clear of the table | motor 7 answers every read (no `NO ANSWER`); the second read shows opening 1.0 open and 0.0 closed; `gripper_check: PASS` with the jaws closing on the lower openings, no fault |
 | P10 L1 with the gripper | yes | L1 on the real adapter with `--confirm-each` (in `$REAL`) and the gripper: `$L1 $REAL --env B601_GRIPPER=1 --end-effector gripper --work $W` (a fresh `W`, the follow terminal and the failure grep as in P5-P8: both cover the twelve scenarios, the four `ee_*` included, and the gripper's wording of the exit lines) | `level: L1 PASS (overridden: arrival_tolerance=0.04)` with E1-E4 PASS; the failure grep prints nothing |
 | P11 the command flow with the CLI | yes | the real command flow ([The command flow on the real arm](#the-command-flow-on-the-real-arm), with the box measured in P9.2) and `dora-moveit-arm`: `home`, `ready`, 5 cm left / right / up / down from `ready` and back, `gripper_open` / `gripper_close` | every move `SUCCEEDED`; the gripper `reached` (or `blocked` on an object); the move chosen for P12's refusal (below) ends `ABORTED` `workspace` with `--plan-only`, the arm not moved; one Ctrl-C: `motors disabled` |
-| P12 the same through Octos | yes | the steps of P11 from Octos (bridge -> moveit-arm-dora-node 0.2.0 -> arm_api), its shell tools denied, and one move the box refuses (checked in P11 with `--plan-only`, below). Needs an Octos skill for this arm (a separate plan) | as P11; the box's move refused `workspace`, the arm not moved |
+| P12a the same through the Open Robot SDK | yes | the steps of P11 through the Open Robot SDK: its robot-exec/2 gateway in process, its ArmProvider sending arm-exec/2 over UDP to `builtin:arm_command` in managed mode (the flow `b601_rs_sdk_real`: arm-exec port 9990, operator port 9988, the app port off), driven by a test driver outside this repository with one confirm gate per step (S0-S13, [results](#p12a-results-2026-12-07)); the token only in memory and in a tmpfs file (0600) removed once `arm_command` is ready | every executed move `succeeded` with its measured joints within 0.04 rad of the plan's end, each 5 cm move within 0.015 m at the tool; the box's move refused `workspace`, not executed; after each task the stop proven and the arm rearmed; a scoped stop in mid-move holds the arm; the SDK's stop, then one SIGINT: `motors disabled`, exit 0; the token in no file |
+| P12b the same through Octos | yes | the steps of P11 from Octos (bridge -> moveit-arm-dora-node 0.2.0 -> arm_api), its shell tools denied, and one move the box refuses (checked in P11 with `--plan-only`, below). Needs an Octos skill for this arm (a separate plan) | as P11; the box's move refused `workspace`, the arm not moved |
 
 **P12's refused move must be checked against the measured box, never the fake flow's stand-in box.** A move picked
 because it leaves the stand-in box (floor 0.20 m) can lie inside a measured box with a lower floor, and would then
@@ -1100,6 +1108,60 @@ Enabled at 26 C (the gripper 26 C). Times are the final reply's `age_s`.
 The exit: one Ctrl-C (`run_real.sh` forwarded one SIGINT), `[b601_rs] motors disabled`, `dora run` exited 0. No
 fault or estop; the failure grep printed nothing. The gripper closed with nothing between the jaws.
 
+#### P12a results (2026-12-07)
+
+On the real B601-RS, the managed flow `b601_rs_sdk_real` (render id `36807926803477c9`), this package at `7b171b0`
+(the node unchanged since `b042173`), dora-moveit `aaa8af1`, the Open Robot SDK at open-robot-stack `bba4d77`:
+
+```bash
+dora-moveit-render --package . --package builtin:arm_command --workspace build/ws \
+    --adapter b601_rs_real --app arm_command --name b601_rs_sdk_real \
+    --set ARM_COMMAND_WORKSPACE=0.15,-0.25,0.032,0.50,0.25,0.50 \
+    --set ARM_API_APP_PORT=off --set ARM_API_OPERATOR_PORT=9988 \
+    --set ARM_EXEC_CONFIG=/run/user/1000/b601-sdk/arm_exec_config.json
+```
+
+The SDK's robot-exec/2 gateway ran in the test driver's process; its ArmProvider sent arm-exec/2 over UDP to
+`arm_command` on port 9990. The config file with the token was written to a new directory in the user's tmpfs (0600)
+just before the flow started and removed once `arm_command` was ready; dora's environment did not carry the token.
+The driver waited before every step until the user, at the arm with a hand on the 48 V switch, pressed Enter alone
+after the step's prompt; any other key, Ctrl-C or the end of input stopped the run the same way: the SDK's stop of
+the whole robot, then one SIGINT to `dora run`. Stop evidence: `max_age` 500 ms, window 250 ms, gap 100 ms,
+stillness 0.01 rad; health and lease TTL 1 s, renewed every 250 ms. Enabled at 27 C.
+
+**Run 1** (`build/real/p12a-sdk-20261207-161357`): S1-S5 passed. S6a, `arm_relative` dy +0.05, succeeded with the
+joints within 0.0088 rad of the plan's end, but the tool moved `[0.0002, 0.0481, -0.0056]` m: 0.6 mm outside the
+driver's own check of ±0.005 m, set from the fake arm's precision. The driver stopped as on any failure: the SDK's
+stop, one SIGINT, the arm lowered onto its stops in 3.7 s, `motors disabled`, exit 0. Under gravity joints 3 and 4
+end about 0.006 rad low, inside the arrival tolerance (0.04 rad); at the tool that is a few millimetres (by the
+forward kinematics, -3.1 and -1.6 mm in z at S6a). The check was widened to ±0.015 m on the real arm (the fake arm
+keeps ±0.005 m): it is there to catch a wrong frame, sign or size, not the arm's tracking.
+
+**Run 2** (`build/real/p12a-sdk-20261207-162856`): **36/36 PASS**. Times are the task's, from its submit to its end.
+
+| Step | What | Result |
+|---|---|---|
+| S0 | the checks before power: the reviewed render, the ports free, no token directory, a terminal | pass |
+| S1 | start the flow: the motors enabled at rest | `arm_command` ready in 1.7 s, latched, epoch 1; `enabled=True`, no fault; the config file removed |
+| S2 | describe | an arm and gripper robot; its capabilities equal the offline pin (`359a8cac8f91`) and the backend's |
+| S3 | the startup's revoke, evidence and rearm | armed in 0.53 s; the arm moved 0.0004 rad |
+| S4, S5 | `arm_named` `home`, `ready` | `succeeded`, 1.79 / 2.09 s; joints within 0.0081 / 0.0100 rad |
+| S6a-d | `arm_relative` 5 cm left, back, right, back (frame `b601_base`) | `succeeded`, 1.89-2.00 s; joints within 0.0084-0.0137 rad; the tool moved 45.2-47.8 mm along y, up to 6.0 mm in z |
+| S7a-d | 5 cm up, back, down, back | `succeeded`, 1.38-1.74 s; joints within 0.0046-0.0117 rad; the tool moved 45.8-54.1 mm along z, under 1 mm across |
+| S8 | `plan_only` `arm_joints` `-0.95 0.52 0.36 0.16 0 0` (P11's refused move) | `failed`: backend `ABORTED` `workspace`, `executed: false`, 0.31 s; the arm did not move |
+| S9 | `plan_only` `arm_named home` | `succeeded`, not executed; the arm did not move |
+| S10a, b | the gripper to 0.0, then 1.0, nothing between the jaws | `succeeded`, `reached` at 0.017 / 0.980, 1.68 / 1.69 s |
+| S11 | `home` from `ready`, the arm's stop 0.3 s into the move | `stop()` returned in 106 ms; the task cancelled, confirmed 0.97 s later; backend `CANCELED`; the arm still in the 0.5 s after |
+| S12 | `arm_named home` | `succeeded`, 2.04 s; joints within 0.0069 rad |
+| S13 | the exit | the SDK's stop of the whole robot, then one SIGINT: `motors disabled`, exit 0, no process left; the token in no file |
+
+After each of the 14 tasks that ended (S4-S8, S10, S12), the SDK proved the arm's stop and rearmed it before the
+next step, 0.99-1.60 s each. The arm's stop evidence was 210-223 ms old at each rearm (`max_age` 500 ms). One arm
+scope proof was refused (its stop window too short: the SDK's known G4) and the next passed. When the SDK received
+the stop evidence, its window had ended 41.9 ms before for the joints (median; at most 52.4 ms) and 86.5 ms for
+the gripper (at most 148.8 ms), each within about 20 ms. The motors reached 40 C, the gripper 27 C. No fault or
+estop. Not run on the real arm: the operator's estop through the SDK, the gripper on an object, Octos (P12b).
+
 ## Known limits
 
 - **Plan in free space only.** dora-moveit's OMPL planner checks collisions with a built-in kinematic model
@@ -1107,11 +1169,11 @@ fault or estop; the failure grep printed nothing. The gripper closed with nothin
   collision checks).
 - The MuJoCo model has no self-collision (the convex hulls of neighbouring links overlap); the arm collides with
   the floor only.
-- **The gripper on the real arm: bring-up P9-P11 only so far.** Calibrated and tuned with motor 7 alone (P9,
-  `tools/gripper_check.py`), then driven by L1's `ee_*` scenarios (P10) and by `gripper_close` / `gripper_open` in
-  the command flow (P11), each time with nothing between the jaws: it has not closed on an object on the real arm
-  (`blocked` and the squeeze are tested on the fake arm only). The lowest effort that passed is 0.5. The simulation
-  has no gripper.
+- **The gripper on the real arm: bring-up P9-P12a only so far.** Calibrated and tuned with motor 7 alone (P9,
+  `tools/gripper_check.py`), then driven by L1's `ee_*` scenarios (P10), by `gripper_close` / `gripper_open` in
+  the command flow (P11) and through the Open Robot SDK (P12a), each time with nothing between the jaws: it has not
+  closed on an object on the real arm (`blocked` and the squeeze are tested on the fake arm only). The lowest effort
+  that passed is 0.5. The simulation has no gripper.
 - **A gripper left enabled at exit.** Motor 7 is disabled only with the arm at rest (rule 4 of
   [The gripper](#the-gripper)). When the exit cannot bring the arm to rest (after an estop or a hardware fault, a
   lowering that stopped, an arm still sinking, a bus error), motor 7 is left enabled holding its last target (the
@@ -1123,6 +1185,9 @@ fault or estop; the failure grep printed nothing. The gripper closed with nothin
   slip (also during the exit's lowering).
 - **A pushed jaw latches the arm.** With the hold fixed (at a target or a contact), jaws pushed open more than 0.3
   for about 0.5 s fault `tracking_error:gripper`, and by rule 2 the whole arm damps.
+- **A relative move ends a few millimetres off at the tool.** The arm stops within its arrival tolerance
+  (0.04 rad), and under gravity joints 3 and 4 end up to about 0.014 rad low: in P12a a 5 cm step moved the tool
+  45-54 mm along its axis and up to 6 mm across ([results](#p12a-results-2026-12-07)).
 - The velocity a RobStride motor reports does not match the derivative of its position in scale or sign (noted
   in the vendor's code). `arm_joint_state` reports `velocity: null`; stillness is judged from positions.
 - `release` while a hardware fault is still present is answered `done` with the estop still set (the latch is
