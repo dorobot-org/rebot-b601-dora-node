@@ -81,6 +81,16 @@ verified:
       and move_measured on ready, gripper close measured from a stamped arm_status); 438 unit tests; fake bus and
       simulation only, real arm: pending (stamps, arm-exec/2, gripper P9-P12)
     report: README.md#conformance-check-l0-l2-manifest-11
+  # the same on dora-moveit master after PR #24 (arm_command's max_pending eviction; no contract or wire change)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: bb1b6e5}   # master
+    package_commit: 0da6fb5
+    date: 2026-12-08
+    levels: >-
+      dora-moveit-check check --level 2, contract defaults, no --set: L2 (L0 all nine PASS; L1 PASS on b601_rs_fake
+      with its gripper: every A check, E1-E4 and A9.source_stamps PASS; L2 on b601_rs_sim all six PASS);
+      dora-moveit-check arm-exec on b601_rs_fake, synthetic TTLs: 14/14 PASS; 487 unit tests; fake bus and
+      simulation only, real arm: P10-P12c ran on aaa8af1, none yet on bb1b6e5
+    report: README.md#conformance-check-l0-l2-manifest-11
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
   adapters:
