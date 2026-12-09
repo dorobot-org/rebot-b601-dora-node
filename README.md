@@ -131,8 +131,14 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   executed successes the arm was usable again 0.44-0.62 s after `SUCCEEDED` (positive stop evidence, nothing to
   rearm; median 0.57 and 0.56 s), against 2.10 s median before the settle stop (one run on `de8231a`, the same
   `arm_exec` code as `bb1b6e5`: evidence after 1.24 s, then a revoke and a rearm). No `NO_FENCE_STOP`, revoke or
-  rearm followed a success; the stop, estop and kill checks keep their own revokes and rearms. Not yet run on the
-  real arm with this core: every real-arm result above ran on `aaa8af1`.
+  rearm followed a success; the stop, estop and kill checks keep their own revokes and rearms. On the real arm since
+  bring-up P12d (next); every real-arm result above ran on `aaa8af1`.
+- Bring-up P12d (2026-12-09, this package at `fce7907`, dora-moveit `442ff01`, the Open Robot SDK at
+  open-robot-stack `7422409`, the gateway side of the settle stop): a quick check of the settle stop on the real arm
+  through P12c's Octos chat (the model `claude-opus-5-5`), MCP proxy and gate. The status, then `ready` executed after
+  a rearm approved at the gate; the arm was usable again **0.565 s** after `SUCCEEDED` (positive stop evidence after
+  the retire's settle stop; no revoke, no rearm), against 2.10 s for P12c's executed `home` on `aaa8af1` (evidence
+  after 1.28 s, then a revoke and a rearm); one Ctrl-C, `motors disabled` ([results](#p12d-results-2026-12-09)).
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -183,7 +189,7 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 flow, L1 in simulation and L2) from [dora-rs/dora-moveit](https://github.com/dora-rs/dora-moveit) at commit
 `442ff01450cb46327ac443fc915ea18f465f3e00` (master after PR #22, contract 1.2, PR #23, arm-exec/2, PR #24,
 `arm_command`'s `max_pending` eviction of the oldest record whatever its kind, and PR #26, the settle stop after a
-success; P10-P12c ran on `aaa8af1`, before PR #24). That commit has
+success; P10-P12c ran on `aaa8af1`, before PR #24, P12d on this commit). That commit has
 everything this package uses: arm controller contract 1.2 with its source stamps (`SourceStamper`; the node reports
 `contract: "1.2"`) and contract 1.1's end effector (`GripperCore`; `end_effector` in `arm_status` only with
 `B601_GRIPPER=1`), port types 2.3, package manifest 1.2 and its renderer (`dora-moveit-render`; an app reads the arm's
@@ -1050,7 +1056,9 @@ dora drops at most a few `tick` inputs of `arm` while the node enables (start-up
 P9, P10, P11 and P12a passed (2026-12-07: [P9](#p9-results-2026-12-07), [P10](#p10-results-2026-12-07),
 [P11](#p11-results-2026-12-07), [P12a](#p12a-results-2026-12-07)); P12b ran in part: one move through Octos,
 counted as passed by the user ([P12b](#p12b-results-2026-12-07)); P12c (2026-12-08) ran in part: the status, a
-plan and one executed move through Octos and the SDK's MCP adapter ([P12c](#p12c-results-2026-12-08)). These steps
+plan and one executed move through Octos and the SDK's MCP adapter ([P12c](#p12c-results-2026-12-08)); P12d
+(2026-12-09) checked the settle stop the same way: the status and one executed move
+([P12d](#p12d-results-2026-12-09)). These steps
 are the user's,
 **each with its own go**, under the rules of
 [Bring-up on the real arm](#bring-up-on-the-real-arm) (a person at the arm with a hand on the 48 V switch; the
@@ -1294,6 +1302,37 @@ Not run on the real arm, at the user's choice: `ready`, the 5 cm steps, the grip
 the gate and a stop in mid-move (R5-R9). Through the same proxy, gate and SDK on the fake arm they passed: 36/36
 scripted, and 31/31 driven by Octos with the LLM.
 
+#### P12d results (2026-12-09)
+
+On the real B601-RS, the settle stop on the merged code: this package at `fce7907` (the node unchanged since
+`b042173`) with dora-moveit `442ff01` (the settle stop), the Open Robot SDK at open-robot-stack `7422409` (its PR #8:
+the gateway takes the settle stop's evidence instead of revoking the domain after a success), and the flow
+`b601_rs_sdk_real` rendered in that checkout (sha256 `abf73145…`: P12c's reviewed render `e8a28897…` line for line
+but for the checkout's path and the render id). P12c's Octos chat (`octos chat`, the model `claude-opus-5-5`), stdio
+MCP proxy, gate and launcher, with these pins; the tokens and the LLM's API key handled as in P12c, in no file.
+
+One run (`build/real/p12d-20261209-094321`):
+
+| Step | What | Result |
+|---|---|---|
+| R1 | the flow and the SDK host | the motors enabled at rest, no fault, 26 C; arm-exec ready, real, latched (`service_restart`) |
+| R2 | the gate and the chat; the status only | one `b601_status` call, no gate request, the arm not moved |
+| R4 | `ready`, to execute | one call: the rearm (`service_restart`) approved at the gate, then the plan (50 points, 1.58 s, at most 0.54 rad, joint 2) approved at the gate; executed (the executor: 50 waypoints, 1.73 s), `SUCCEEDED`, the stop `confirmed`; the result's measured joints, as Octos read them back, within 0.010 rad of `ready` (joint 4 the farthest) |
+| R10 | the exit | the chat ended, the gate closed, one Ctrl-C: the operator's stop, the host, one SIGINT; the arm lowered onto its stops in 3.3 s, `motors disabled`, exit 0; the key and the tokens in no file; the motors at most 38 C (the gripper 27 C) |
+
+R3 (a plan-only `home`) was not run: the rearm came with the move's own call.
+
+On the arm-exec/2 wire: two dispatches (the plan shown at the gate, then the execution), each retired once, no
+`retirement_unknown`. The execution's retire sent the settle stop (`dora.log`: the fence stop `issued`, then
+`confirmed`, within the second of `SUCCEEDED`), and positive stop evidence came **0.565 s** after `SUCCEEDED` (the P12c
+kit's `tools/settle_metrics.py`): no `NO_FENCE_STOP`, no revoke, no rearm, the domain usable at once. P12c's run 2
+(`aaa8af1`, open-robot-stack `6118f2b`) measured the same way: `NO_FENCE_STOP`, positive evidence after 1.28 s, then a
+revoke and a rearm, usable again after 2.10 s. The only later revoke came 22.7 s after the success, when the chat
+ended and the proxy released its SDK session. Not part of this quick check on the real arm: the 5 cm steps, the
+gripper, the box's refusal, a refusal at the gate and a stop in mid-move (R5-R9). On the fake arm with this stack
+(no hardware) the P12c kit's scripted run passed 36/36 twice (after its 10 executed successes the arm usable again
+after a median 0.56 s, no `NO_FENCE_STOP`, no rearm), and `dora-moveit-check arm-exec` 15/15.
+
 ## Known limits
 
 - **Plan in free space only.** dora-moveit's OMPL planner checks collisions with a built-in kinematic model
@@ -1321,9 +1360,9 @@ scripted, and 31/31 driven by Octos with the LLM.
   (0.04 rad), and under gravity joints 3 and 4 end up to about 0.014 rad low: in P12a a 5 cm step moved the tool
   45-54 mm along its axis and up to 6 mm across ([results](#p12a-results-2026-12-07)), in P12b a 3 cm step up
   26.5 mm ([results](#p12b-results-2026-12-07)).
-- **Octos on the real arm: two moves so far.** P12b executed one relative move through Octos and its gate, P12c
-  `home` through the SDK's MCP adapter and its gate; `ready`, the gripper, the box's refusal and a stop in mid-move
-  ran through Octos and a gate on the fake arm only. Octos repeats a call that was refused or not answered (its
+- **Octos on the real arm: three moves so far.** P12b executed one relative move through Octos and its gate, P12c
+  `home` and P12d `ready` through the SDK's MCP adapter and its gate; the gripper, the box's refusal and a stop in
+  mid-move ran through Octos and a gate on the fake arm only. Octos repeats a call that was refused or not answered (its
   Anthropic adapter drops the tool results from the history); the gate refuses each repeat that nobody approves. The skill and the gate are outside this repository. A STOP of the bridge flow by dora while a request is in
   flight ends the octos-robot-skills bridge (`2ac146e`) by SIGKILL after 15 s, the flow exiting 1;
   moveit-arm-dora-node still stops the move (seen on the fake arm).
