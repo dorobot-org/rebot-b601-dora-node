@@ -105,6 +105,20 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   the tool 26.5 mm up), then one Ctrl-C: `motors disabled` ([results](#p12b-results-2026-12-07)). The user ended the
   bring-up there and counted it as passed; the other P11 steps ran through the skill and its gate on the fake arm
   only.
+- Bring-up P12c (2026-12-08, this package at `0da6fb5`, dora-moveit `aaa8af1`, the Open Robot SDK at
+  open-robot-stack `6118f2b`): Octos (the model `claude-opus-5-5`) drove the real arm through the SDK's MCP adapter,
+  its robot-exec/2 gateway and arm-exec/2 to `builtin:arm_command` in managed mode (P12a's flow `b601_rs_sdk_real`),
+  with a gate at the arm for every rearm and every executed motion. In the second run the status, a plan-only
+  `home` (after a rearm approved at the gate) and an executed `home` (every joint within 0.008 rad) passed; `ready`
+  was refused at the gate without an answer and not repeated; each exit: one Ctrl-C, `motors disabled`
+  ([results](#p12c-results-2026-12-08)). R5-R9 (the 5 cm steps, the gripper, the box's refusal, a refusal at the
+  gate, a stop in mid-move) ran on the fake arm only.
+- Core `bb1b6e5` (2026-12-08, dora-moveit master after PR #24: `arm_command`'s `max_pending` evicts the oldest record
+  whatever its kind, so a long session no longer loses its retires; no change to the contract, arm_api or the
+  arm-exec/2 wire): without hardware the 487 tests pass, the conformance check reaches **L2**, and
+  `dora-moveit-check arm-exec` passes 14/14 on the fake arm and its gripper
+  ([Conformance check](#conformance-check-l0-l2-manifest-11)). Not yet run on the real arm with this core: every
+  real-arm result above ran on `aaa8af1`.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -153,7 +167,9 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 
 `pyproject.toml` installs dora-moveit (a dependency of the node) and dora-mujoco (the `dev` extra: the simulation
 flow, L1 in simulation and L2) from [dora-rs/dora-moveit](https://github.com/dora-rs/dora-moveit) at commit
-`aaa8af1042008908ca342a4d3daf069e1e9f50fd` (master after PR #22, contract 1.2, and PR #23, arm-exec/2). That commit has
+`bb1b6e504a168488babf3407c747925a6766ef9c` (master after PR #22, contract 1.2, PR #23, arm-exec/2, and PR #24,
+`arm_command`'s `max_pending` eviction of the oldest record whatever its kind; P10-P12c ran on `aaa8af1`, before PR
+#24). That commit has
 everything this package uses: arm controller contract 1.2 with its source stamps (`SourceStamper`; the node reports
 `contract: "1.2"`) and contract 1.1's end effector (`GripperCore`; `end_effector` in `arm_status` only with
 `B601_GRIPPER=1`), port types 2.3, package manifest 1.2 and its renderer (`dora-moveit-render`; an app reads the arm's
@@ -639,6 +655,14 @@ host's boot id). L2 on `b601_rs_sim`: all six PASS (reach includes `ready`, larg
 --health-ttl-ns 1000000000 --lease-ttl-ns 2000000000` (adapter `b601_rs_fake`): 14/14 PASS, `dora run` ended by one
 interrupt, exit 0, no traceback.
 
+Re-run 2026-12-08 with dora-moveit installed from git at `bb1b6e5` (`core_commit_source: direct_url`; node code
+`0da6fb5`, run on the pin change before its commit), dora 1.1.0, no hardware, every command inside a network
+namespace with loopback only, `B601_BUS=fake`. Defaults, `--level 2`: **L2**, every L0, L1 and L2 check as on
+`aaa8af1` (L1 on `b601_rs_fake` with its gripper: E1-E4 and `A9.source_stamps` PASS, 1238 `arm_joint_state` and
+256 `arm_status` stamped; L2 stop confirmed in 0.04 s, then 0.0000 rad; dataflow exit 0). `dora-moveit-check
+arm-exec`, the same arguments: 14/14 PASS (`plan_only` and `move_measured` on `ready`, the gripper's close measured
+from a stamped `arm_status`), no traceback. The unit tests: 487 passed.
+
 Render ids depend on the absolute paths and the interpreter of the machine that renders, so they identify these
 runs, not a flow in general (`render.json` next to each `.gen.yml`).
 
@@ -1000,7 +1024,9 @@ dora drops at most a few `tick` inputs of `arm` while the node enables (start-up
 
 P9, P10, P11 and P12a passed (2026-12-07: [P9](#p9-results-2026-12-07), [P10](#p10-results-2026-12-07),
 [P11](#p11-results-2026-12-07), [P12a](#p12a-results-2026-12-07)); P12b ran in part: one move through Octos,
-counted as passed by the user ([P12b](#p12b-results-2026-12-07)). These steps are the user's,
+counted as passed by the user ([P12b](#p12b-results-2026-12-07)); P12c (2026-12-08) ran in part: the status, a
+plan and one executed move through Octos and the SDK's MCP adapter ([P12c](#p12c-results-2026-12-08)). These steps
+are the user's,
 **each with its own go**, under the rules of
 [Bring-up on the real arm](#bring-up-on-the-real-arm) (a person at the arm with a hand on the 48 V switch; the
 command, what to expect and when to cut the 48 V agreed before each powered run). Run them inside tmux
@@ -1207,6 +1233,42 @@ through the same skill, bridge and gate (the kit's rehearsal, without an LLM), a
 and the gripper also from Octos with the LLM. With tmux's mouse on, a middle click pastes tmux's buffer into a pane:
 text pasted into the gate before a request refuses that request (in run 2 the idle gate was restarted to drop it).
 
+#### P12c results (2026-12-08)
+
+On the real B601-RS, P12a's flow `b601_rs_sdk_real` (its reviewed render, sha256 `e8a28897…`), this package at
+`0da6fb5` (the node unchanged since `b042173`), dora-moveit `aaa8af1` (the pin moved to `bb1b6e5` after this run), the
+Open Robot SDK at open-robot-stack `6118f2b`. Octos (`octos chat`, the model `claude-opus-5-5`) reached the arm
+through the SDK: a stdio MCP proxy with seven tools (the status, the named poses, a relative move, joints, the
+gripper, stop, estop), the SDK's MCP adapter on 127.0.0.1:9991 with its robot-exec/2 gateway in process, its
+ArmProvider sending arm-exec/2 over UDP 9990 to `builtin:arm_command` in managed mode (operator port 9988, the app
+port off). Every rearm and every motion the proxy would execute first goes to a gate at the arm: it shows the request
+and the plan and acts only on Enter alone; any other key, no answer within 25 s or a closed terminal refuses; a key
+typed before the prompt is dropped; any key during a motion sends a stop to the operator port. The launcher, the
+proxy and the gate are a kit outside this repository: the arm-exec token was only in a tmpfs file removed once
+`arm_command` was ready, the adapter's token in a tmpfs file removed at the stop, the LLM's API key only in the
+chat's environment, and none of them is in any file. One Ctrl-C in the launcher's pane stops everything: the
+operator's stop, the SDK host, then one SIGINT to `dora run`.
+
+**Run 1** (`build/real/p12c-20261208-152742`): the motors enabled at rest, no fault, arm-exec ready and latched; then,
+before the chat started, a Ctrl-C reached the launcher's pane (most likely a click into that pane, then Ctrl-C): the
+operator's stop, the host, one SIGINT, `motors disabled`, exit 0. Nothing moved.
+
+**Run 2** (`build/real/p12c-20261208-153159`):
+
+| Step | What | Result |
+|---|---|---|
+| R1 | the flow and the SDK host | the motors enabled at rest, no fault, 28 C; arm-exec ready, real, latched (`service_restart`), the description `359a8cac8f91` |
+| R2 | the gate and the chat; the status only | the gate tied to the run arm-exec describes; one `b601_status` call, no gate request, the arm not moved |
+| R3 | in the chat: plan `home`, not executed | first try: five rearm requests reached the gate and were refused without an answer (the keys went to another terminal), Octos repeating the call by itself; nothing moved. Then, with the chat restarted and asked to call once: the rearm approved at the gate, the plan `planned` (50 points, 0.28 s, at most 0.028 rad), not executed |
+| R4 | `home`, then `ready`, to execute | `home`: approved at the gate (two Enters typed before the prompt dropped), executed in 0.27 s, every joint within 0.008 rad of 0, the arm rearmed by the proxy; `ready`: refused at the gate after 25 s without an answer (an Enter typed before the prompt dropped), not executed, not repeated |
+| R10 | the exit | the chat ended, the gate closed, one Ctrl-C: the operator's stop, the host, one SIGINT, `motors disabled` in 2 s, exit 0; no process left, the ports free, the key and the tokens in no file; the motors at 41 C |
+
+On the arm-exec/2 wire of run 2: four dispatches (three plans and one execution), each retired once, no
+`retirement_unknown`; the kit's check of the stop evidence's age passed each time (no refusal for a short window).
+Not run on the real arm, at the user's choice: `ready`, the 5 cm steps, the gripper, the box's refusal, a refusal at
+the gate and a stop in mid-move (R5-R9). Through the same proxy, gate and SDK on the fake arm they passed: 36/36
+scripted, and 31/31 driven by Octos with the LLM.
+
 ## Known limits
 
 - **Plan in free space only.** dora-moveit's OMPL planner checks collisions with a built-in kinematic model
@@ -1234,9 +1296,10 @@ text pasted into the gate before a request refuses that request (in run 2 the id
   (0.04 rad), and under gravity joints 3 and 4 end up to about 0.014 rad low: in P12a a 5 cm step moved the tool
   45-54 mm along its axis and up to 6 mm across ([results](#p12a-results-2026-12-07)), in P12b a 3 cm step up
   26.5 mm ([results](#p12b-results-2026-12-07)).
-- **Octos on the real arm: one move so far.** P12b executed one relative move through Octos and its gate; `home`,
-  `ready`, the gripper, the box's refusal and a stop in mid-move ran through the skill and its gate on the fake arm
-  only. The skill and the gate are outside this repository. A STOP of the bridge flow by dora while a request is in
+- **Octos on the real arm: two moves so far.** P12b executed one relative move through Octos and its gate, P12c
+  `home` through the SDK's MCP adapter and its gate; `ready`, the gripper, the box's refusal and a stop in mid-move
+  ran through Octos and a gate on the fake arm only. Octos repeats a call that was refused or not answered (its
+  Anthropic adapter drops the tool results from the history); the gate refuses each repeat that nobody approves. The skill and the gate are outside this repository. A STOP of the bridge flow by dora while a request is in
   flight ends the octos-robot-skills bridge (`2ac146e`) by SIGKILL after 15 s, the flow exiting 1;
   moveit-arm-dora-node still stops the move (seen on the fake arm).
 - The velocity a RobStride motor reports does not match the derivative of its position in scale or sign (noted
