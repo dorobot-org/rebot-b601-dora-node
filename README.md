@@ -18,7 +18,7 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
 | Tools | [`tools/read_state.py`](tools/read_state.py) (the joints, with `--gripper` motor 7 and with `--fk` the tool point (x, y, z), read with the motors off: P1, P9), [`tools/gripper_check.py`](tools/gripper_check.py) (P9: small gripper moves at low force, motor 7 alone powered), [`tools/run_real.sh`](tools/run_real.sh) (the first Ctrl-C as one SIGINT to `dora run`, later ones ignored), [`tools/hold.py`](tools/hold.py) (P2) |
 | Apps | [`apps/joint_moves.py`](apps/joint_moves.py) (MoveGroup: home, three targets, home; `APP_SCALE`, `APP_ARRIVAL_TOLERANCE`, `APP_PROBE`), [`apps/print_state.py`](apps/print_state.py) (read only) |
 
-**Status (2026-12-07).**
+**Status (2026-12-08).**
 
 - On the contract (this version, with dora-moveit 302acb1 and d484024): dora-moveit's L1 conformance checks pass on
   the fake arm started at `home`, on the fake arm started at the real arm's rest reading (joints 2 and 3 at -0.022, on
@@ -35,8 +35,8 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
 - Core from git (2026-12-05, dora-moveit `8af0f50` installed by `pyproject.toml`, no checkout; see
   [Core version](#core-version)): without hardware the 230 tests pass, the conformance check reaches **L2** again,
   L1 at arrival 0.04 passes, and so does the fake arm from the hard stops. Not yet run on the real arm with this core.
-- Contract 1.2 stamps (2026-12-06, on the fake bus only; contract 1.2 is in dora-moveit since `15402df`, the pin is
-  `aaa8af1`, see below): the node reports `contract: "1.2"`. `arm_joint_state` carries `seq`, `stamp_mono_ns`
+- Contract 1.2 stamps (2026-12-06, on the fake bus only; contract 1.2 is in dora-moveit since `15402df`, the pin was
+  then `aaa8af1`; for the pin now see [Core version](#core-version)): the node reports `contract: "1.2"`. `arm_joint_state` carries `seq`, `stamp_mono_ns`
   (the frame time of the oldest motor feedback frame that makes up the positions; a stale motor keeps its old
   time), `stamp_uncertainty_ns` (that frame's), `source_instance` and `boot_id`. A motor answers each request (an
   MIT command; with the motors off, the read's disable) with one status frame, and a fresh frame is taken as the
@@ -119,6 +119,20 @@ dataflows that run dora-moveit's own nodes against each of them. dora-moveit its
   `dora-moveit-check arm-exec` passes 14/14 on the fake arm and its gripper
   ([Conformance check](#conformance-check-l0-l2-manifest-11)). Not yet run on the real arm with this core: every
   real-arm result above ran on `aaa8af1`.
+- Core `442ff01` (2026-12-08, dora-moveit master after PR #26, the settle stop: a `retire` of an executed motion that
+  has ended sends a fence stop when no motion of its stop domain is ACTIVE, so the gateway gets positive stop evidence
+  after a success with no revoke, latch or rearm; `arm_exec` stays 2.0, no change to the contract, arm_api or the
+  arm-exec/2 wire): without hardware the 487 tests pass, the conformance check reaches **L2**, and
+  `dora-moveit-check arm-exec` passes 15/15 on the fake arm and its gripper (the new step `settle_after_success`:
+  evidence positive after the retire's settle stop, no revoke). The P12c kit's scripted fake-arm run (36 checks, see
+  [P12c](#p12c-results-2026-12-08); the Open Robot SDK at `6118f2b`, unchanged, drives `b601_rs_fake` through its
+  gateway) passed 36/36 twice. The kit pins B601 main `0da6fb5` (the same node code as this version) and its venv;
+  `442ff01`'s `dora_moveit` was bind-mounted over that venv's in the run's own mount namespace. After each of its 10
+  executed successes the arm was usable again 0.44-0.62 s after `SUCCEEDED` (positive stop evidence, nothing to
+  rearm; median 0.57 and 0.56 s), against 2.10 s median before the settle stop (one run on `de8231a`, the same
+  `arm_exec` code as `bb1b6e5`: evidence after 1.24 s, then a revoke and a rearm). No `NO_FENCE_STOP`, revoke or
+  rearm followed a success; the stop, estop and kill checks keep their own revokes and rearms. Not yet run on the
+  real arm with this core: every real-arm result above ran on `aaa8af1`.
 - Before the contract (2026-12-02, the old `joint_commands` / `joint_positions` node): bring-up P1-P4 ran on the
   real arm; P4 executed full moves with arrival within 0.04 rad.
 
@@ -167,9 +181,9 @@ core's forward kinematics is checked against MuJoCo's on the URDF.
 
 `pyproject.toml` installs dora-moveit (a dependency of the node) and dora-mujoco (the `dev` extra: the simulation
 flow, L1 in simulation and L2) from [dora-rs/dora-moveit](https://github.com/dora-rs/dora-moveit) at commit
-`bb1b6e504a168488babf3407c747925a6766ef9c` (master after PR #22, contract 1.2, PR #23, arm-exec/2, and PR #24,
-`arm_command`'s `max_pending` eviction of the oldest record whatever its kind; P10-P12c ran on `aaa8af1`, before PR
-#24). That commit has
+`442ff01450cb46327ac443fc915ea18f465f3e00` (master after PR #22, contract 1.2, PR #23, arm-exec/2, PR #24,
+`arm_command`'s `max_pending` eviction of the oldest record whatever its kind, and PR #26, the settle stop after a
+success; P10-P12c ran on `aaa8af1`, before PR #24). That commit has
 everything this package uses: arm controller contract 1.2 with its source stamps (`SourceStamper`; the node reports
 `contract: "1.2"`) and contract 1.1's end effector (`GripperCore`; `end_effector` in `arm_status` only with
 `B601_GRIPPER=1`), port types 2.3, package manifest 1.2 and its renderer (`dora-moveit-render`; an app reads the arm's
@@ -662,6 +676,17 @@ namespace with loopback only, `B601_BUS=fake`. Defaults, `--level 2`: **L2**, ev
 256 `arm_status` stamped; L2 stop confirmed in 0.04 s, then 0.0000 rad; dataflow exit 0). `dora-moveit-check
 arm-exec`, the same arguments: 14/14 PASS (`plan_only` and `move_measured` on `ready`, the gripper's close measured
 from a stamped `arm_status`), no traceback. The unit tests: 487 passed.
+
+Re-run 2026-12-08 with dora-moveit installed from git at `442ff01` (`core_commit_source: direct_url`; node code
+`0da6fb5`, unchanged since; run on the pin change before its commit), dora 1.1.0, no hardware, every command inside a
+network namespace with loopback only, `B601_BUS=fake`. Defaults, `--level 2`: **L2**, every L0, L1 and L2 check as
+before (L1 on `b601_rs_fake` with its gripper: E1-E4 and `A9.source_stamps` PASS, 1238 `arm_joint_state` and 258
+`arm_status` stamped; L2 reach includes `ready`, largest error 0.0000 rad; stop confirmed in 0.04 s, then 0.0001 rad;
+dataflow exit 0). `dora-moveit-check arm-exec`, the same arguments: 15/15 PASS (the core now has 15 steps:
+`settle_after_success` retires the executed `ready` move and reads positive evidence after its settle stop, with no
+revoke). The unit tests: 487 passed (with `REBOT_VENDOR` set; without it 480 pass and the 7 that need the vendor URDF
+skip). `build/b601_rs.xml` was built with `tools/build_sim.py` first (git-ignored; byte-identical to the main
+checkout's).
 
 Render ids depend on the absolute paths and the interpreter of the machine that renders, so they identify these
 runs, not a flow in general (`render.json` next to each `.gen.yml`).

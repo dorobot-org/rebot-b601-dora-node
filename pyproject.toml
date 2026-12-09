@@ -14,12 +14,12 @@ dependencies = [
     "numpy",
     "pyyaml",
     "motorbridge>=0.5,<0.6",
-    "dora-moveit @ git+https://github.com/dora-rs/dora-moveit@bb1b6e504a168488babf3407c747925a6766ef9c#subdirectory=dora_moveit",
+    "dora-moveit @ git+https://github.com/dora-rs/dora-moveit@442ff01450cb46327ac443fc915ea18f465f3e00#subdirectory=dora_moveit",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "dora-mujoco @ git+https://github.com/dora-rs/dora-moveit@bb1b6e504a168488babf3407c747925a6766ef9c#subdirectory=dora-mujoco",
+    "dora-mujoco @ git+https://github.com/dora-rs/dora-moveit@442ff01450cb46327ac443fc915ea18f465f3e00#subdirectory=dora-mujoco",
     "dora-rs==1.1.0",        # the dora CLI and the dora-rs Python package must be the same version
     "dora-rs-cli==1.1.0",
     "mujoco",
