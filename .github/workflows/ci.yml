@@ -1,0 +1,84 @@
+# No hardware anywhere in this workflow: no CAN, no motors. The conformance checks run the manifest's fake adapter
+# (b601_rs_fake, B601_BUS=fake) and its MuJoCo adapter (b601_rs_sim); they never run a real flow.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The vendor repository (URDF and meshes, not copied here), at a fixed commit. A sibling of this checkout, where
+  # tests/conftest.py looks without REBOT_VENDOR.
+  VENDOR_REPO: vectorBH6/reBotArm_control_py
+  VENDOR_COMMIT: 40ab6ce58fec3c58cb603efb3f30240d6f5849e4
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+defaults:
+  run:
+    working-directory: rebot-b601-dora-node
+
+jobs:
+  test:
+    name: tests + conformance (fake arm, MuJoCo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rebot-b601-dora-node
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.VENDOR_REPO }}
+          ref: ${{ env.VENDOR_COMMIT }}
+          path: reBotArm_control_py
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11" # requires-python >= 3.11 (dora-moveit needs it)
+          cache: pip
+          cache-dependency-path: rebot-b601-dora-node/pyproject.toml
+
+      - name: Install the package, dora-moveit and dora 1.1.0 (pyproject.toml pins)
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip list | grep -i -E '^(dora|mujoco|motorbridge)(-[a-z]+)* '
+          dora --version
+
+      - name: Build the MuJoCo model (build/b601_rs.xml)
+        run: python tools/build_sim.py ../reBotArm_control_py/urdf/00-arm-rs_asm-v3/urdf/00-arm-rs_asm-v3.urdf
+
+      - name: Unit tests (fake bus)
+        run: python -m pytest -ra -p no:cacheprovider
+
+      - name: Conformance L0-L2 (L1 on the fake arm, L2 in MuJoCo)
+        env:
+          MUJOCO_HEADLESS: "1"
+        run: >-
+          dora-moveit-check check --package . --arm b601_rs --workspace build/ws --level 2
+          --work build/conformance
+
+      - name: arm-exec/2 on the fake arm (synthetic TTLs)
+        run: >-
+          dora-moveit-check arm-exec --package . --arm b601_rs --workspace build/ws-exec
+          --health-ttl-ns 1000000000 --lease-ttl-ns 2000000000
+
+      - name: Upload the reports and dataflow logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            rebot-b601-dora-node/build/
+            !rebot-b601-dora-node/build/b601_rs.xml
+          retention-days: 14
+          if-no-files-found: ignore
