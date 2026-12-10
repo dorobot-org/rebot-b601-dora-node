@@ -159,6 +159,11 @@ python tools/build_sim.py $REBOT_VENDOR/urdf/00-arm-rs_asm-v3/urdf/00-arm-rs_asm
 pytest
 ```
 
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), on every pull request and push to `main`) does the same
+on `ubuntu-latest` with Python 3.11 and the vendor repository at a fixed commit, then runs the
+[conformance check](#conformance-check-l0-l2-manifest-11) to `--level 2` (L1 on the fake arm, L2 in MuJoCo) and
+`dora-moveit-check arm-exec` on the fake arm. No hardware: it never runs a real flow.
+
 The dora CLI must be the same version as the `dora-rs` Python package (1.1.0): an older `dora` earlier on `PATH`
 fails with "Could not initiate node from environment variable".
 
