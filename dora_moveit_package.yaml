@@ -104,6 +104,20 @@ verified:
       positive stop evidence (median 0.57 / 0.56 s) and no NO_FENCE_STOP, revoke or rearm (the stop, estop and kill
       checks keep their own); fake bus and simulation only, real arm: P10-P12c ran on aaa8af1, none yet on 442ff01
     report: README.md#conformance-check-l0-l2-manifest-11
+  # real B601-RS on dora-moveit 442ff01 (settle stop): P12d (Octos + open-robot-stack 7422409) and the 4-repo closed
+  # loop through published dorobot-org/arp-sdk v0.2.0a1 (6365651) mcp-adapter + octos-robot-skills (de188f3)
+  - core: {repo: https://github.com/dora-rs/dora-moveit, commit: 442ff01}   # master
+    package_commit: 8499e1c
+    date: 2026-12-09
+    levels: >-
+      real B601-RS: P12d (fce7907, same node code; Octos ready within 0.010 rad, settle stop positive evidence 0.565 s
+      after SUCCEEDED, no NO_FENCE_STOP or rearm); plus 4-repo MCP closed loop via published arp-sdk v0.2.0a1 (6365651)
+      mcp-adapter + octos-robot-skills (de188f3) arp-mcp-ctl.py on b601_rs_real (desc_sha 359a8cac8f91): preflight
+      health/discover/state PASS, rearm epoch 1->2, plan_only(ready) succeeded (executed=false, 0.689 s), ready
+      succeeded (2.966 s, max joint error 0.0123 rad, settle stop kept domain unlatched), back-to-back home without
+      rearm succeeded (2.590 s, max joint error 0.0088 rad, settle stop kept domain unlatched), arp-mcp-ctl stop
+      latched arm+gripper, single SIGINT -> motors disabled exit 0 (29 C / gripper 31 C, no fault)
+    report: README.md#p12d-results-2026-12-09
 provides:
   arms: {b601_rs: arms/b601_rs.arm.yaml}
   adapters:
