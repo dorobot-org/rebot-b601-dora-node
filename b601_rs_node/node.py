@@ -24,7 +24,11 @@ and is disabled with the others, only at rest (``ArmController.close``). dora 1.
 
 Environment:
   B601_ENABLE       "1" to power the motors; anything else reads only (default: read only)
-  B601_BUS          "motorbridge" (default) or "fake" (an ideal arm, no hardware)
+  B601_BUS          "motorbridge" (default), "rtos" (OK3588-C FreeRTOS CPU3 AMP CAN1 over SHM),
+                    or "fake" (an ideal arm, no hardware)
+  B601_RTOS_SHM     rtos bus only: AMP shared-memory device path (default: /dev/rk3588_amp_shm)
+  B601_RTOS_WATCHDOG_MS
+                    rtos bus only: FreeRTOS hard-RT damping watchdog timeout in ms (default: 100)
   B601_FAKE_START   fake arm only: its start pose, 6 comma-separated joint angles in rad (default: the
                     description's home); e.g. "0,-0.022,-0.022,0,0,0", the real arm's rest reading on its hard stops
   B601_GRIPPER      "1" to drive the gripper (motor 7, the hardware config's ``gripper`` section; on the real bus
@@ -49,6 +53,7 @@ from typing import Callable, Optional, Tuple
 
 from b601_rs_node.adapter import B601Adapter, make_core
 from b601_rs_node.bus import FakeBus, MotorBridgeBus
+from b601_rs_node.rtos_bus import RtosBus
 from b601_rs_node.console import say
 from b601_rs_node.controller import ArmController
 from b601_rs_node.gripper import GRIPPER_START_TOL, GripperMotor
@@ -111,7 +116,8 @@ def build_controller(env=os.environ, desc=None, clock: Callable[[], float] = tim
     joints = desc.chains[0].joints
     if tuple(j.name for j in joints) != hw.joints:
         raise RuntimeError(f"description joints {[j.name for j in joints]} != hardware joints {list(hw.joints)}")
-    fake = env.get("B601_BUS", "motorbridge") == "fake"
+    bus_kind = env.get("B601_BUS", "motorbridge")
+    fake = bus_kind == "fake"
     gripper = env.get("B601_GRIPPER") == "1"
     if gripper and hw.gripper is None:
         raise ValueError(f"B601_GRIPPER=1: the hardware config {hw_path} has no gripper section")
@@ -126,6 +132,23 @@ def build_controller(env=os.environ, desc=None, clock: Callable[[], float] = tim
         obj = fake_gripper_object(env.get("B601_FAKE_GRIPPER_OBJECT")) if gripper else None
         bus = FakeBus(hw, start_joints=desc.chains[0].named_poses["home"] if start is None else start,
                       gripper_start=FAKE_GRIPPER_START if gripper else None, gripper_object=obj)
+    elif bus_kind == "rtos":
+        if env.get("B601_FAKE_START"):
+            _warn_ignored("B601_FAKE_START", "the fake arm's start pose only (B601_BUS=fake)")
+        margin = hw.limit_tolerance + 0.1
+        j_lims = []
+        for m, j in zip(hw.motors, joints):
+            a = m.to_motor(j.lower - margin)
+            b = m.to_motor(j.upper + margin)
+            j_lims.append((min(a, b), max(a, b)))
+        bus = RtosBus(
+            hw,
+            gripper=gripper,
+            shm_path=env.get("B601_RTOS_SHM", "/dev/rk3588_amp_shm"),
+            watchdog_ms=int(env.get("B601_RTOS_WATCHDOG_MS", "100")),
+            allow_motion=(env.get("B601_ENABLE") == "1"),
+            joint_limits=j_lims,
+        )
     else:
         if env.get("B601_FAKE_START"):
             _warn_ignored("B601_FAKE_START", "the fake arm's start pose only (B601_BUS=fake)")
